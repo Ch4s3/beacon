@@ -164,10 +164,31 @@ def publish(assertion):
     )
     if response.get("checksum") != checksum:
         sys.exit("ForgePM reported a different release checksum")
-    with urllib.request.urlopen(f"{ORIGIN}/api/v1/packages/{PACKAGE}/releases/{version}/download", timeout=20) as downloaded:
-        if hashlib.sha256(downloaded.read(len(tarball) + 1)).hexdigest() != checksum:
-            sys.exit("Downloaded release checksum does not match the published archive")
-    result = f"Published Beacon {version} and verified the public download. SHA-256 {checksum}"
+    verify_release(version, checksum)
+
+
+def public_get(path):
+    response = subprocess.run(
+        ["curl", "--disable", "--fail", "--silent", "--show-error", "--proto", "=https",
+         "--connect-timeout", "8", "--max-time", "25", "--max-filesize", "16777216",
+         "--user-agent", "Beacon-Release/0.2.1", ORIGIN + path],
+        capture_output=True, check=False,
+        env={key: value for key, value in os.environ.items()
+             if key not in ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "FORGE_TOKEN")},
+    )
+    if response.returncode:
+        sys.exit(f"Public verification request failed (curl {response.returncode})")
+    return response.stdout
+
+
+def verify_release(version, checksum):
+    route = f"/api/v1/packages/{PACKAGE}/releases/{version}"
+    metadata = json.loads(public_get(route))
+    if metadata.get("checksum") != checksum:
+        sys.exit("ForgePM's release checksum does not match the expected archive")
+    if hashlib.sha256(public_get(route + "/download")).hexdigest() != checksum:
+        sys.exit("Downloaded release checksum does not match the expected archive")
+    result = f"Verified the public Beacon {version} download. SHA-256 {checksum}"
     print(result)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
         summary.write(result + "\n")
@@ -176,10 +197,20 @@ def publish(assertion):
 def main():
     if os.environ.get("FORGE_TOKEN"):
         sys.exit("This workflow requires GitHub OIDC without a stored ForgePM token")
+    verify_sha = os.environ.get("VERIFY_SHA256", "")
+    if verify_sha:
+        if not re.fullmatch(r"[a-f0-9]{64}", verify_sha) or os.environ.get("PUBLISH") == "true":
+            sys.exit("Supply a SHA-256 with publish disabled to verify an existing release")
+        version = tomllib.loads(Path("forge.toml").read_text())["package"]["version"]
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+            sys.exit("Expected a stable Beacon release")
+        verify_release(version, verify_sha)
+        return
     assertion = actions_assertion()
     report_identity_shape(assertion)
     if os.environ.get("PUBLISH") == "true":
         publish(assertion)
+
 
 
 if __name__ == "__main__":
