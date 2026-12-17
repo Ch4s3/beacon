@@ -1,0 +1,152 @@
+"""Publish the selected Beacon source tree using a fresh Actions identity."""
+
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ORIGIN = "https://forgepm.org"
+ISSUER = "https://token.actions.githubusercontent.com"
+PACKAGE = "beacon"
+SOURCES = [".march-version", "LICENSE", "README.md", "examples", "forge.toml", "lib", "test"]
+
+
+class RejectRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+private_http = urllib.request.build_opener(RejectRedirect())
+
+
+def request_json(url, step, *, payload=None, headers=None, expected=200):
+    try:
+        req = urllib.request.Request(url, data=payload, headers=headers or {})
+        with private_http.open(req, timeout=20) as response:
+            if response.status != expected:
+                sys.exit(f"{step} responded with HTTP {response.status}")
+            data = response.read(131073)
+            if len(data) > 131072:
+                sys.exit(f"{step} exceeded the response size limit")
+            return json.loads(data)
+    except urllib.error.HTTPError as error:
+        sys.exit(f"{step} responded with HTTP {error.code}")
+    except (OSError, ValueError):
+        sys.exit(f"{step} did not return a valid response")
+
+
+def actions_assertion():
+    url = urllib.parse.urlsplit(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"])
+    host = url.hostname or ""
+    if (
+        url.scheme != "https"
+        or url.username is not None
+        or url.port not in (None, 443)
+        or url.fragment
+        or not (host == "actions.githubusercontent.com" or host.endswith(".actions.githubusercontent.com"))
+    ):
+        sys.exit("Unexpected GitHub Actions identity endpoint")
+    query = urllib.parse.parse_qsl(url.query)
+    query = [(name, value) for name, value in query if name != "audience"]
+    query.append(("audience", ORIGIN))
+    endpoint = url._replace(query=urllib.parse.urlencode(query)).geturl()
+    response = request_json(
+        endpoint,
+        "GitHub Actions token request",
+        headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]},
+    )
+    assertion = response.get("value", "")
+    if not isinstance(assertion, str) or not 0 < len(assertion) <= 12288:
+        sys.exit("GitHub Actions did not return a usable assertion")
+    return assertion
+
+
+def report_identity_shape(assertion):
+    header, claims, _ = assertion.split(".")
+    header, claims = [
+        json.loads(base64.urlsafe_b64decode(section + "=" * (-len(section) % 4)))
+        for section in (header, claims)
+    ]
+    repository = os.environ["GITHUB_REPOSITORY"]
+    checks = {
+        "algorithm": header.get("alg") == "RS256",
+        "issuer": claims.get("iss") == ISSUER,
+        "audience": claims.get("aud") == ORIGIN,
+        "repository": claims.get("repository", "").casefold() == repository.casefold(),
+        "protected branch": claims.get("ref") == "refs/heads/main"
+            and claims.get("ref_protected") in (True, "true"),
+        "dispatch event": claims.get("event_name") == "workflow_dispatch",
+        "environment": claims.get("environment") == "forgepm",
+        "workflow": claims.get("workflow_ref", "").casefold()
+            == f"{repository}/.github/workflows/publish.yml@refs/heads/main".casefold(),
+    }
+    for name, success in checks.items():
+        print(f"Identity claim {name} {'matched' if success else 'did not match'}")
+    if not all(checks.values()):
+        sys.exit("GitHub's identity claims did not match the release configuration")
+
+
+def publish(assertion):
+    manifest = tomllib.loads(Path("forge.toml").read_text())["package"]
+    version = manifest["version"]
+    if manifest["name"] != PACKAGE or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        sys.exit("Expected a stable Beacon release")
+    sha = os.environ["GITHUB_SHA"]
+    tarball = subprocess.check_output(
+        ["git", "archive", "--format=tar.gz", "--prefix=beacon/", sha, "--", *SOURCES]
+    )
+    checksum = hashlib.sha256(tarball).hexdigest()
+    result = request_json(
+        ORIGIN + "/api/v1/auth/oidc",
+        "ForgePM trusted publishing exchange",
+        payload=json.dumps({"provider": "github", "token": assertion, "package": PACKAGE}).encode(),
+        headers={"Content-Type": "application/json"},
+        expected=201,
+    )
+    key = result.get("key", "")
+    if not isinstance(key, str) or not re.fullmatch(r"fpm_oidc_[a-f0-9]{64}", key):
+        sys.exit("ForgePM did not return a scoped workload credential")
+    boundary = "beacon-" + secrets.token_hex(24)
+    multipart = (
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"checksum\"\r\n\r\n{checksum}\r\n"
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"tarball\"; filename=\"beacon-{version}.tar.gz\"\r\n"
+        "Content-Type: application/gzip\r\n\r\n"
+    ).encode() + tarball + f"\r\n--{boundary}--\r\n".encode()
+    response = request_json(
+        f"{ORIGIN}/api/v1/packages/{PACKAGE}/releases",
+        "ForgePM release upload",
+        payload=multipart,
+        headers={"Authorization": "Bearer " + key, "Content-Type": f"multipart/form-data; boundary={boundary}"},
+        expected=201,
+    )
+    if response.get("checksum") != checksum:
+        sys.exit("ForgePM reported a different release checksum")
+    with urllib.request.urlopen(f"{ORIGIN}/api/v1/packages/{PACKAGE}/releases/{version}/download", timeout=20) as downloaded:
+        if hashlib.sha256(downloaded.read(len(tarball) + 1)).hexdigest() != checksum:
+            sys.exit("Downloaded release checksum does not match the published archive")
+    result = f"Published Beacon {version} and verified the public download. SHA-256 {checksum}"
+    print(result)
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+        summary.write(result + "\n")
+
+
+def main():
+    if os.environ.get("FORGE_TOKEN"):
+        sys.exit("This workflow requires GitHub OIDC without a stored ForgePM token")
+    assertion = actions_assertion()
+    report_identity_shape(assertion)
+    if os.environ.get("PUBLISH") == "true":
+        publish(assertion)
+
+
+if __name__ == "__main__":
+    main()
