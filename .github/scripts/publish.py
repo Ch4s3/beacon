@@ -44,6 +44,42 @@ def request_json(url, step, *, payload=None, headers=None, expected=200):
         sys.exit(f"{step} did not return a valid response")
 
 
+def forgepm_json(url, step, payload, headers):
+    if not url.startswith(ORIGIN + "/"):
+        sys.exit("Unexpected ForgePM endpoint")
+    header_bytes = "".join(f"{name}: {value}\n" for name, value in headers.items()).encode()
+    with os.fdopen(os.memfd_create("forgepm-publish"), "wb+") as body:
+        body.write(payload)
+        body.flush()
+        body.seek(0)
+        process = subprocess.run(
+            ["curl", "--disable", "--silent", "--show-error", "--proto", "=https",
+             "--connect-timeout", "8", "--max-time", "30", "--max-filesize", "131072",
+             "--user-agent", "Beacon-Release/0.2.1", "--header", "@-",
+             "--data-binary", f"@/proc/self/fd/{body.fileno()}",
+             "--write-out", "\n%{http_code}\t%header{cf-ray}\t%header{cf-mitigated}", url],
+            input=header_bytes, capture_output=True, check=False, pass_fds=(body.fileno(),),
+            env={key: value for key, value in os.environ.items()
+                 if key not in ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "FORGE_TOKEN")},
+        )
+    if process.returncode:
+        sys.exit(f"{step} failed at the HTTPS transport (curl {process.returncode})")
+    response, _, metadata = process.stdout.rpartition(b"\n")
+    status, _, edge = metadata.partition(b"\t")
+    if status != b"201":
+        ray, _, mitigation = edge.partition(b"\t")
+        trace = f", Cloudflare ray {ray.decode()}" if re.fullmatch(rb"[a-f0-9]+-[A-Z]+", ray) else ""
+        challenge = ", Cloudflare challenge" if mitigation == b"challenge" else ""
+        sys.exit(f"{step} responded with HTTP {status.decode()}{trace}{challenge}")
+    try:
+        value = json.loads(response)
+    except ValueError:
+        sys.exit(f"{step} did not return valid JSON")
+    if not isinstance(value, dict):
+        sys.exit(f"{step} did not return a JSON object")
+    return value
+
+
 def actions_assertion():
     url = urllib.parse.urlsplit(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"])
     host = url.hostname or ""
@@ -105,12 +141,11 @@ def publish(assertion):
         ["git", "archive", "--format=tar.gz", "--prefix=beacon/", sha, "--", *SOURCES]
     )
     checksum = hashlib.sha256(tarball).hexdigest()
-    result = request_json(
+    result = forgepm_json(
         ORIGIN + "/api/v1/auth/oidc",
         "ForgePM trusted publishing exchange",
         payload=json.dumps({"provider": "github", "token": assertion, "package": PACKAGE}).encode(),
         headers={"Content-Type": "application/json"},
-        expected=201,
     )
     key = result.get("key", "")
     if not isinstance(key, str) or not re.fullmatch(r"fpm_oidc_[a-f0-9]{64}", key):
@@ -121,12 +156,11 @@ def publish(assertion):
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"tarball\"; filename=\"beacon-{version}.tar.gz\"\r\n"
         "Content-Type: application/gzip\r\n\r\n"
     ).encode() + tarball + f"\r\n--{boundary}--\r\n".encode()
-    response = request_json(
+    response = forgepm_json(
         f"{ORIGIN}/api/v1/packages/{PACKAGE}/releases",
         "ForgePM release upload",
         payload=multipart,
         headers={"Authorization": "Bearer " + key, "Content-Type": f"multipart/form-data; boundary={boundary}"},
-        expected=201,
     )
     if response.get("checksum") != checksum:
         sys.exit("ForgePM reported a different release checksum")
