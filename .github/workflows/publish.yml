@@ -8,6 +8,10 @@ on:
         type: boolean
         required: true
         default: true
+      verify_sha256:
+        description: Verify an existing release without uploading
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -32,4 +36,5 @@ jobs:
       - name: Publish with GitHub OIDC
         env:
           PUBLISH: ${{ inputs.publish }}
+          VERIFY_SHA256: ${{ inputs.verify_sha256 }}
         run: python3 .github/scripts/publish.py
