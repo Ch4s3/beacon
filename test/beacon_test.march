@@ -1,0 +1,32 @@
+mod BeaconTest do
+
+  needs IO.Random
+  needs IO.Clock
+
+  describe "trace context" do
+    test "validates version 00, lower-case IDs, and sampling flags" do
+      let header = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03"
+      let valid =
+        match Beacon.parse_parent(header) do
+        Some(parent) -> do
+          parent.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736" && parent.span_id == "00f067aa0ba902b7" && parent.sampled
+        end
+        None -> false
+        end
+      assert valid
+      assert Option.is_none(Beacon.parse_parent("00-00000000000000000000000000000000-00f067aa0ba902b7-01"))
+      assert Option.is_none(Beacon.parse_parent("00-4BF92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+      assert Option.is_none(Beacon.parse_parent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-zz"))
+    end
+    test "skips unsampled traces" do
+      let skipped =
+        {
+          trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+          span_id: "00f067aa0ba902b7",
+          sampled: false
+        }
+      assert Option.is_none(Beacon.start(Some(skipped), "download", Beacon.Server))
+    end
+  end
+
+end

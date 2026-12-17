@@ -1,0 +1,105 @@
+mod BeaconRequestCaptureTest do
+
+  needs IO.Clock
+  needs IO.Mut
+  needs IO.Random
+
+  describe "request capture" do
+    test "matches named path segments and ignores a catch-all" do
+      let rules =
+        [
+          ("name", Beacon.RequestCapture.Keep),
+          ("version", Beacon.RequestCapture.Keep)
+        ]
+      let captured =
+        Beacon.RequestCapture.path_params(
+          rules,
+          "/docs/:name/:version/*",
+          ["docs", "hello%20world", "0.1.0", "unlisted"]
+        )
+      assert List.length(captured) == 2
+      assert List.is_empty(Beacon.RequestCapture.path_params(rules, "/packages/:name", ["users", "alice"]))
+    end
+    test "matches decoded keys, preserves repeated values, and enforces rule precedence" do
+      let rules =
+        [
+          ("q", Beacon.RequestCapture.Keep),
+          ("key", Beacon.RequestCapture.Keep),
+          ("KEY", Beacon.RequestCapture.Drop),
+          ("id", Beacon.RequestCapture.Redact)
+        ]
+      let captured =
+        Beacon.RequestCapture.query_params(
+          rules,
+          "q=one+fish&q=two%20fish&k%65y=SECRET&unknown=HIDDEN&ID=PRIVATE"
+        )
+      let span =
+        match Beacon.start(None, "GET /packages", Beacon.Server) do
+        Some(started) -> Beacon.finish(started, false, captured)
+        None -> panic("could not start test span")
+        end
+      let payload = Beacon.span_json(span)
+      assert String.contains(payload, "one fish")
+      assert String.contains(payload, "two fish")
+      assert String.contains(payload, "[REDACTED]")
+      assert !String.contains(payload, "SECRET")
+      assert !String.contains(payload, "HIDDEN")
+      assert !String.contains(payload, "PRIVATE")
+    end
+    test "body capture is opt-in and does not retain nested data or unlisted fields" do
+      let rules =
+        [
+          ("qty", Beacon.RequestCapture.Keep),
+          ("password", Beacon.RequestCapture.Redact),
+          ("nested", Beacon.RequestCapture.Keep)
+        ]
+      let json =
+        "{\"qty\":2,\"password\":\"SECRET\",\"nested\":{\"hidden\":\"PRIVATE\"},\"unlisted\":false}"
+      let result =
+        Beacon.RequestCapture.body_fields(
+          rules,
+          "application/json; charset=utf-8",
+          json
+        )
+      assert List.length(result) == 2
+      assert List.is_empty(Beacon.RequestCapture.body_fields([], "application/json", json))
+      assert List.is_empty(Beacon.RequestCapture.body_fields(rules, "text/plain", json))
+      assert List.length(Beacon.RequestCapture.body_fields(rules, "application/x-www-form-urlencoded", "qty=2&password=SECRET")) == 2
+    end
+    test "renders captured parameters in the span popover with HTML escaping" do
+      let store = Beacon.Store.open("beacon:test:request-params")
+      let captured =
+        Beacon.RequestCapture.query_params(
+          [("q", Beacon.RequestCapture.Keep)],
+          "q=%3Cscript%3E"
+        )
+      match Beacon.start(None, "GET /packages", Beacon.Server) do
+      Some(started) -> do
+        let _ = Beacon.Store.record(store, Beacon.finish(started, false, captured))
+        let filters =
+          {
+            query: "",
+            errors_only: false,
+            min_duration: 0,
+            time_range: Beacon.Dashboard.LastMinutes(30),
+            facets: []
+          }
+        let page =
+          Beacon.Dashboard.render_filtered(
+            store,
+            "/observability",
+            Some(started.context.trace_id),
+            0,
+            filters
+          )
+        assert String.contains(page, "URL parameters")
+        assert String.contains(page, "Query · q")
+        assert String.contains(page, "&lt;script&gt;")
+        assert !String.contains(page, "<script>")
+      end
+      None -> panic("could not start test span")
+      end
+    end
+  end
+
+end

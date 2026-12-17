@@ -1,0 +1,106 @@
+mod Beacon.Store do
+
+  needs IO.Mut
+  needs IO.Clock
+
+  type Entry = { sequence : Int, span : Beacon.Finished }
+
+  type Store = { counts : Vault(Int), slots : Vault(Entry) }
+
+  type Batch = { cursor : Int, skipped : Int, spans : List(Beacon.Finished) }
+
+  fn capacity() do
+    256
+  end
+
+  fn retention_ms() do
+    1800000
+  end
+
+  doc """Open a process-local store identified by application-owned names."""
+  fn open(name : String) : Store do
+    let counts : Vault(Int) = Authority.must(Vault.open(name ++ ":counts"))
+    let slots : Vault(Entry) = Authority.must(Vault.open(name ++ ":slots"))
+    { counts: counts, slots: slots }
+  end
+
+  pfn slot(sequence) do
+    int_to_string(sequence % capacity())
+  end
+
+  doc """Keep one completed span. Under contention or oversize, count the drop without waiting."""
+  fn record(store : Store, span : Beacon.Finished) do
+    if String.byte_size(Beacon.span_json(span)) > 8192 do
+      do
+        let _ = Vault.incr(store.counts, "dropped", 1)
+        ()
+      end
+    else
+      if Vault.put_new(store.counts, "writer", 1) do
+        do
+          let sequence = Vault.incr(store.counts, "reserved", 1)
+          let _ =
+            Vault.set(
+              store.slots,
+              slot(sequence),
+              { sequence: sequence, span: span }
+            )
+          let _ = Vault.incr(store.counts, "latest", 1)
+          let _ = Vault.delete(store.counts, "writer")
+          ()
+        end
+      else
+        do
+          let _ = Vault.incr(store.counts, "dropped", 1)
+          ()
+        end
+      end
+    end
+  end
+
+  fn latest(store : Store) do
+    Vault.get_or(store.counts, "latest", 0)
+  end
+
+  fn dropped(store : Store) do
+    Vault.get_or(store.counts, "dropped", 0)
+  end
+
+  fn evicted(store : Store) do
+    Math.max_int(0, latest(store) - capacity())
+  end
+
+  doc """Read a bounded slice from oldest to newest. Skips include overwritten and expired spans."""
+  fn after(store : Store, cursor : Int, limit : Int) : Batch do
+    let high = latest(store)
+    let low = Math.max_int(cursor + 1, high - capacity() + 1)
+    let stop =
+      Math.min_int(
+        high + 1,
+        low + Math.max_int(0, Math.min_int(limit, capacity()))
+      )
+    let cutoff = System.monotonic_time() - retention_ms()
+    let spans =
+      List.filter_map(List.range(low, stop), fn sequence ->
+        match Vault.get(store.slots, slot(sequence)) do
+        Some(entry) -> do
+          if entry.sequence == sequence && entry.span.started.start_ms + entry.span.duration_ms >= cutoff do
+            Some(entry.span)
+          else
+            None
+          end
+        end
+        None -> None
+        end
+      )
+    let next = Math.max_int(cursor, stop - 1)
+    { cursor: next, skipped: next - cursor - List.length(spans), spans: spans }
+  end
+
+  doc """Return spans in completion order within the retention window."""
+  fn recent(store : Store) do
+    let batch = after(store, 0, capacity())
+    batch.spans
+  end
+
+end

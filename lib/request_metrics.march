@@ -1,0 +1,104 @@
+mod Beacon.RequestMetrics do
+
+  needs IO.Clock
+  needs IO.Mut
+
+  type Summary = {
+    requests : Int,
+    errors : Int,
+    minutes : Int,
+    p50 : Option(Int),
+    p95 : Option(Int)
+  }
+
+  doc """Open the counters for one configured route. Use a fixed route template to keep cardinality bounded."""
+  fn open(name : String) : Vault(Int) do
+    Authority.must(Vault.open(name ++ ":request-metrics"))
+  end
+
+  pfn bounds() do
+    [
+      1,
+      5,
+      10,
+      25,
+      50,
+      100,
+      250,
+      500,
+      1000,
+      2500,
+      5000,
+      10000,
+      30000,
+      60000,
+      120000
+    ]
+  end
+
+  pfn key(minute, bound, failed) do
+    int_to_string(minute) ++
+    ":" ++
+    int_to_string(bound) ++
+    (if failed do ":error" else ":ok" end)
+  end
+
+  doc """Count a completed request in one duration bucket without allocating a trace. The last bucket includes durations above 120 seconds."""
+  fn record(counters : Vault(Int), duration_ms : Int, failed : Bool) do
+    match System.now_ms() do
+    Ok(now) -> do
+      let bound =
+        Option.unwrap_or(
+          List.find(bounds(), fn upper -> duration_ms <= upper),
+          120000
+        )
+      let k = key(now / 60000, bound, failed)
+      let _ = Vault.put_new_ttl(counters, k, 0, 1860)
+      let _ = Vault.incr(counters, k, 1)
+      ()
+    end
+    Err(_) -> ()
+    end
+  end
+
+  pfn histogram(counters, minutes) do
+    List.map(bounds(), fn bound ->
+      let (ok, errors) =
+        List.fold_left(minutes, (0, 0), fn (acc, minute) ->
+          let (ok, errors) = acc
+          (ok + Vault.get_or(counters, key(minute, bound, false), 0), errors + Vault.get_or(counters, key(minute, bound, true), 0))
+        )
+      (bound, ok + errors, errors)
+    )
+  end
+
+  pfn percentile(bins, rank) do
+    match bins do
+    Nil -> None
+    Cons((bound, count, _), rest) -> if rank <= count do Some(bound) else percentile(rest, rank - count) end
+    end
+  end
+
+  doc """Summarize up to 30 minutes of counters at minute resolution. Percentiles are bucket upper bounds, with 120 seconds denoting the overflow bucket."""
+  fn summarize(counters : Vault(Int), from_ms : Int, to_ms : Int) : Summary do
+    let now = Result.unwrap_or(System.now_ms(), 0)
+    let start = Math.max_int(from_ms / 60000, now / 60000 - 29)
+    let finish = Math.min_int(to_ms, now) / 60000
+    let minutes = List.range(start, finish + 1)
+    let bins = histogram(counters, minutes)
+    let (requests, errors) =
+      List.fold_left(bins, (0, 0), fn (totals, bin) ->
+        let (requests, errors) = totals
+        let (_, count, failed) = bin
+        (requests + count, errors + failed)
+      )
+    {
+      requests: requests,
+      errors: errors,
+      minutes: List.length(minutes),
+      p50: if requests == 0 do None else percentile(bins, (requests + 1) / 2) end,
+      p95: if requests == 0 do None else percentile(bins, (requests * 95 + 99) / 100) end
+    }
+  end
+
+end

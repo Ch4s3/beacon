@@ -1,0 +1,1410 @@
+mod Beacon.Dashboard do
+
+  needs IO.Clock
+  needs IO.Mut
+
+  type TimeRange = LastMinutes(Int) | DuringMillis(Int, Int)
+
+  type SpanLog = {
+    trace_id : String,
+    span_id : String,
+    level : String,
+    message : String
+  }
+
+  type TimedLog = { at_ms : Int, entry : SpanLog }
+
+  type Filters = {
+    query : String,
+    errors_only : Bool,
+    min_duration : Int,
+    time_range : TimeRange,
+    facets : List((String, String))
+  }
+
+  doc """Decode the time range shared by dashboard requests and WebSocket updates."""
+  fn parse_time_range(preset : String, from_ms : String, to_ms : String) : TimeRange do
+    match preset do
+    "1m" -> LastMinutes(1)
+    "5m" -> LastMinutes(5)
+    "15m" -> LastMinutes(15)
+    "custom" -> do
+      match (string_to_int(from_ms), string_to_int(to_ms)) do
+      (Some(lo), Some(hi)) -> do
+        if lo >= 0 && hi > lo && hi <= 253402300799999 do
+          DuringMillis(lo, hi)
+        else
+          LastMinutes(30)
+        end
+      end
+      _ -> LastMinutes(30)
+      end
+    end
+    _ -> LastMinutes(30)
+    end
+  end
+
+  doc """Whether the selected range advances with the current time."""
+  fn rolling(range : TimeRange) do
+    match range do
+    LastMinutes(_) -> true
+    DuringMillis(_, _) -> false
+    end
+  end
+
+  doc """Resolve the dashboard range to inclusive Unix millisecond bounds."""
+  fn range_bounds(range : TimeRange, now : Int) do
+    match range do
+    LastMinutes(minutes) -> (now - minutes * 60000, now)
+    DuringMillis(lo, hi) -> (lo, hi)
+    end
+  end
+
+  pfn range_parameters(range) do
+    match range do
+    LastMinutes(30) -> []
+    LastMinutes(minutes) -> [("range", int_to_string(minutes) ++ "m")]
+    DuringMillis(lo, hi) -> do
+      [
+        ("range", "custom"),
+        ("from", int_to_string(lo)),
+        ("to", int_to_string(hi))
+      ]
+    end
+    end
+  end
+
+  doc """Allowlisted attributes exposed as filters in the built-in trace explorer."""
+  fn facet_fields() do
+    [
+      ("http.request.method", "HTTP method"),
+      ("http.route", "Route"),
+      ("http.response.status_code", "HTTP status"),
+      ("span.kind", "Span kind"),
+      ("span.failed.name", "Failed span"),
+      ("service.name", "Service"),
+      ("server.address", "Server"),
+      ("db.system.name", "Database"),
+      ("db.operation.name", "Database operation"),
+      ("forgepm.cache.outcome", "Cache"),
+      ("forgepm.storage.operation", "Storage operation"),
+      ("error.type", "Error type")
+    ]
+  end
+
+  pfn entry_value(attribute) do
+    match attribute do
+    Beacon.Text(key, value) -> (key, value)
+    Beacon.Integer(key, value) -> (key, int_to_string(value))
+    end
+  end
+
+  pfn value_on(span : Beacon.Finished, field) do
+    if field == "span.failed.name" do
+      if span.failed do Some(span.started.name) else None end
+    else
+      if field == "span.kind" do
+        Some(match span.started.kind do
+        Beacon.Server -> "server"
+        Beacon.Client -> "client"
+        Beacon.Internal -> "internal"
+        end)
+      else
+        do
+          let attribute =
+            List.find(span.attributes, fn attr ->
+              let (key, _) = entry_value(attr)
+              key == field
+            )
+          Option.map(attribute, fn item ->
+            let (_, value) = entry_value(item)
+            value
+          )
+        end
+      end
+    end
+  end
+
+  pfn filter_query(filters : Filters, extra) do
+    let plain =
+      List.filter([
+        ("q", filters.query),
+        ("min_ms", if filters.min_duration > 0 do int_to_string(filters.min_duration) else "" end),
+        ("errors", if filters.errors_only do "1" else "" end)
+      ], fn pair ->
+        let (_, value) = pair
+        value != ""
+      )
+    let pairs =
+      List.append(
+        plain,
+        List.append(
+          range_parameters(filters.time_range),
+          List.append(filters.facets, extra)
+        )
+      )
+    if List.is_empty(pairs) do
+      ""
+    else
+      "?" ++ Html.escape_attr(String.join(List.map(pairs, fn pair -> do
+        let (key, value) = pair
+        Uri.encode(key) ++ "=" ++ Uri.encode(value)
+      end), "&"))
+    end
+  end
+
+  pfn set_facet(filters : Filters, field, value) do
+    let others =
+      List.filter(filters.facets, fn pair ->
+        let (key, _) = pair
+        key != field
+      )
+    let facets = if value == "" do others else List.append(others, [(field, value)]) end
+    {
+      query: filters.query,
+      errors_only: filters.errors_only,
+      min_duration: filters.min_duration,
+      time_range: filters.time_range,
+      facets: facets
+    }
+  end
+
+  pfn label_for(field) do
+    match List.find(facet_fields(), fn pair -> do
+      let (key, _) = pair
+      key == field
+    end) do
+    Some((_, label)) -> Some(label)
+    None -> None
+    end
+  end
+
+  pfn facet_link(base, filters, field, value, label, class_name) do
+    "<a class=\"" ++
+    class_name ++
+    "\" href=\"" ++
+    base ++
+    filter_query(set_facet(filters, field, value), []) ++
+    "\" data-field=\"" ++
+    Html.escape_attr(field) ++
+    "\" data-label=\"" ++
+    Html.escape_attr(label) ++
+    "\" data-value=\"" ++
+    Html.escape_attr(value) ++
+    "\" title=\"Filter by " ++
+    Html.escape_attr(label) ++
+    "\">" ++
+    Html.escape(value) ++
+    "</a>"
+  end
+
+  pfn chips(base, filters : Filters) do
+    let links =
+      List.map(filters.facets, fn pair ->
+        let (key, value) = pair
+
+        let label = Option.unwrap_or(label_for(key), key)
+        "<a class=\"chip\" href=\"" ++
+        base ++
+        filter_query(set_facet(filters, key, ""), []) ++
+        "\" aria-label=\"Remove " ++
+        Html.escape_attr(label ++ ": " ++ value) ++
+        "\"><span>" ++
+        Html.escape(label ++ ": " ++ value) ++
+        "</span><span aria-hidden=\"true\">×</span></a>"
+      )
+    if List.is_empty(links) do
+      ""
+    else
+      "<div class=\"chips\" aria-label=\"Active attribute filters\">" ++
+      String.join(links, "") ++
+      "</div>"
+    end
+  end
+
+  pfn facet_picker(base, filters, spans) do
+    let fields =
+      List.filter_map(facet_fields(), fn pair ->
+        let (field, label) = pair
+
+        let values =
+          List.fold_left(spans, [], fn (seen, span) ->
+            match value_on(span, field) do
+            Some(value) -> do
+              if value == "" || List.length(seen) >= 12 || List.any(seen, fn item -> item == value) do
+                seen
+              else
+                Cons(value, seen)
+              end
+            end
+            None -> seen
+            end
+          )
+        if List.is_empty(values) do
+          None
+        else
+          Some(
+            "<div><dt>" ++
+            label ++
+            "</dt><dd>" ++
+            String.join(List.map(List.reverse(values), fn value -> facet_link(base, filters, field, value, label, "facet-value")), "") ++
+            "</dd></div>"
+          )
+        end
+      )
+    let body =
+      if List.is_empty(fields) do
+        "<p>Captured attributes appear here when traces arrive.</p>"
+      else
+        "<dl>" ++ String.join(fields, "") ++ "</dl>"
+      end
+    "<details class=\"facet-picker\" data-beacon-region=\"facets\"><summary>Add filter</summary>" ++
+    body ++
+    "</details>"
+  end
+
+  pfn ms(value) do
+    int_to_string(value) ++ " ms"
+  end
+
+  pfn percentile_value(durations, count, percent) do
+    List.head_opt(List.drop(durations, (count * percent + 99) / 100 - 1))
+  end
+
+  pfn percentile(durations, count, percent) do
+    match percentile_value(durations, count, percent) do
+    Some(value) -> ms(value)
+    None -> "—"
+    end
+  end
+
+  pfn metric(label, value) do
+    "<div class=\"metric\"><dt>" ++
+    label ++
+    "</dt><dd>" ++
+    value ++
+    "</dd></div>"
+  end
+
+  pfn summary(requests) do
+    let count = List.length(requests)
+    let failed = List.length(List.filter(requests, fn span -> span.failed))
+    let elapsed =
+      List.sort_by(
+        List.map(requests, fn span -> span.duration_ms),
+        fn (a, b) -> a <= b
+      )
+    "<dl class=\"metrics\" data-beacon-region=\"metrics\">" ++
+    metric("Sampled requests", int_to_string(count)) ++
+    metric("Failed requests", int_to_string(failed)) ++
+    metric("Median latency", percentile(elapsed, count, 50)) ++
+    metric("p95 latency", percentile(elapsed, count, 95)) ++
+    "</dl>"
+  end
+
+  pfn is_server(span : Beacon.Finished) do
+    match span.started.kind do
+    Beacon.Server -> true
+    _ -> false
+    end
+  end
+
+  pfn trace_row(base, filters, span : Beacon.Finished, trace_spans) do
+    let id = span.started.context.trace_id
+    let route = Option.unwrap_or(value_on(span, "http.route"), span.started.name)
+    let method =
+      match value_on(span, "http.request.method") do
+      Some(value) -> do
+        facet_link(
+          base,
+          filters,
+          "http.request.method",
+          value,
+          "HTTP method",
+          "verb"
+        )
+      end
+      None -> ""
+      end
+    let status =
+      match value_on(span, "http.response.status_code") do
+      Some(value) -> do
+        facet_link(
+          base,
+          filters,
+          "http.response.status_code",
+          value,
+          "HTTP status",
+          if span.failed do "outcome failure" else "outcome" end
+        )
+      end
+      None -> if span.failed do "Error" else "Completed" end
+      end
+    let span_error =
+      if !span.failed && List.any(trace_spans, fn child -> child.failed) do
+        "<small class=\"span-error-summary\">Span error</small>"
+      else
+        ""
+      end
+    "<tr><td><div class=\"request\">" ++
+    method ++
+    "<a href=\"" ++
+    base ++
+    filter_query(filters, [("trace", id)]) ++
+    "\">" ++
+    Html.escape(route) ++
+    "</a></div><code class=\"trace-id\">" ++
+    Html.escape(id) ++
+    "</code></td><td>" ++
+    status ++
+    span_error ++
+    "</td><td class=\"duration\">" ++
+    ms(span.duration_ms) ++
+    "</td></tr>"
+  end
+
+  pfn collection(store, export_dropped) do
+    "<footer class=\"collection\" data-beacon-region=\"collection\"><span>Local instance · 30-minute retention</span>" ++
+    "<dl><div><dt>Local drops</dt><dd>" ++
+    int_to_string(Beacon.Store.dropped(store)) ++
+    "</dd></div><div><dt>Overwritten</dt><dd>" ++
+    int_to_string(Beacon.Store.evicted(store)) ++
+    "</dd></div><div><dt>Export drops</dt><dd>" ++
+    int_to_string(export_dropped) ++
+    "</dd></div></dl></footer>"
+  end
+
+  pfn time_picker(range) do
+    let (preset, from_ms, to_ms) =
+      match range do
+      LastMinutes(minutes) -> (int_to_string(minutes) ++ "m", "", "")
+      DuringMillis(lo, hi) -> ("custom", int_to_string(lo), int_to_string(hi))
+      end
+    let options =
+      [
+        ("1m", "Last 1 minute"),
+        ("5m", "Last 5 minutes"),
+        ("15m", "Last 15 minutes"),
+        ("30m", "Last 30 minutes"),
+        ("custom", "Custom range")
+      ]
+    "<label class=\"range\">Time range<select name=\"range\" id=\"beacon-range\">" ++ String.join(List.map(options, fn pair -> do
+      let (value, label) = pair
+      "<option value=\"" ++
+      value ++
+      "\"" ++
+      (if preset == value do " selected" else "" end) ++
+      ">" ++
+      label ++
+      "</option>"
+    end), "") ++ "</select></label>" ++ "<input type=\"hidden\" name=\"from\" value=\"" ++ from_ms ++ "\"><input type=\"hidden\" name=\"to\" value=\"" ++ to_ms ++ "\">"
+  end
+
+  pfn custom_times() do
+    "<div class=\"custom-times\" id=\"beacon-custom-times\" hidden>" ++
+    "<label>From (local time)<input type=\"datetime-local\" step=\"1\" id=\"beacon-from\"></label>" ++
+    "<label>To (local time)<input type=\"datetime-local\" step=\"1\" id=\"beacon-to\"></label></div>"
+  end
+
+  pfn filter_form(base, filters : Filters) do
+    let checked = if filters.errors_only do " checked" else "" end
+    let min_value =
+      if filters.min_duration > 0 do
+        int_to_string(filters.min_duration)
+      else
+        ""
+      end
+    "<form class=\"filters\" method=\"get\" action=\"" ++ base ++ "\">" ++ String.join(List.map(filters.facets, fn pair -> do
+      let (key, value) = pair
+      "<input type=\"hidden\" name=\"" ++
+      Html.escape_attr(key) ++
+      "\" value=\"" ++
+      Html.escape_attr(value) ++
+      "\">"
+    end), "") ++ "<div class=\"search\"><label for=\"beacon-query\">Operation, trace ID, or attribute</label><input id=\"beacon-query\" name=\"q\" maxlength=\"160\" autocomplete=\"off\" placeholder=\"Search traces · try method:GET\" value=\"" ++ Html.escape_attr(filters.query) ++ "\"><div class=\"suggestions\" id=\"beacon-suggestions\" role=\"listbox\" aria-label=\"Trace filter suggestions\" hidden></div></div>" ++ "<label class=\"minimum\">Min. duration (ms)<input type=\"number\" name=\"min_ms\" min=\"0\" placeholder=\"0\" value=\"" ++ min_value ++ "\"></label>" ++ time_picker(filters.time_range) ++ "<div class=\"actions\"><label class=\"check\"><input name=\"errors\" value=\"1\" type=\"checkbox\"" ++ checked ++ ">Errors only</label>" ++ "<button type=\"submit\">Apply filters</button><a href=\"" ++ base ++ "\">Reset</a></div>" ++ custom_times() ++ "</form>"
+  end
+
+  pfn spans_by_trace(spans) do
+    List.fold_left(spans, Map.empty(), fn (traces, span) ->
+      let id = span.started.context.trace_id
+      Map.insert(
+        traces,
+        id,
+        Cons(span, Map.get_or(traces, id, [], Map.str_cmp)),
+        Map.str_cmp
+      )
+    )
+  end
+
+  pfn matching_requests(requests, traces, filters : Filters) do
+    let query = String.to_lowercase(String.trim(filters.query))
+    List.filter(requests, fn span ->
+      let trace_id = span.started.context.trace_id
+      let trace_spans = Map.get_or(traces, trace_id, [], Map.str_cmp)
+      let matches_query =
+        query == "" || String.contains(trace_id, query) || List.any(trace_spans, fn candidate -> String.contains(String.to_lowercase(candidate.started.name), query))
+      let matches_facets =
+        List.all(filters.facets, fn pair ->
+          let (field, value) = pair
+          List.any(
+            trace_spans,
+            fn candidate -> value_on(candidate, field) == Some(value)
+          )
+        )
+      matches_query && (!filters.errors_only || List.any(trace_spans, fn candidate -> candidate.failed)) && span.duration_ms >= filters.min_duration && matches_facets
+    )
+  end
+
+  pfn listing(base, requests, matches, spans, traces, filters : Filters, include_form) do
+    let body =
+      if List.is_empty(matches) do
+        if List.is_empty(requests) do
+          "<p class=\"empty\">No traces in this time range.</p>"
+        else
+          "<p class=\"empty\" role=\"status\">No traces match these filters.</p>"
+        end
+      else
+        "<div class=\"table-scroll\"><table><thead><tr><th scope=\"col\">Operation</th><th scope=\"col\">Outcome</th>" ++
+        "<th scope=\"col\">Duration</th></tr></thead><tbody>" ++
+        String.join(List.map(matches, fn span -> trace_row(base, filters, span, Map.get_or(traces, span.started.context.trace_id, [], Map.str_cmp))), "") ++
+        "</tbody></table></div>"
+      end
+    "<section class=\"panel\"><div class=\"panel-heading\"><h2>Recent traces</h2>" ++
+    "<span class=\"result-count\" data-beacon-region=\"count\">" ++
+    int_to_string(List.length(matches)) ++
+    " of " ++
+    int_to_string(List.length(requests)) ++
+    "</span></div>" ++
+    (if include_form do filter_form(base, filters) ++ chips(base, filters) else "" end) ++
+    facet_picker(base, filters, spans) ++
+    "<div data-beacon-region=\"results\">" ++
+    body ++
+    "</div></section>"
+  end
+
+  pfn bucket(requests, lo, hi) do
+    let matching =
+      List.filter(
+        requests,
+        fn span -> span.started.wall_ms >= lo && span.started.wall_ms <= hi
+      )
+    let volume = List.length(matching)
+    let durations =
+      List.sort_by(
+        List.map(matching, fn span -> span.duration_ms),
+        fn (a, b) -> a <= b
+      )
+    {
+      lo: lo,
+      hi: hi,
+      volume: volume,
+      errors: List.length(List.filter(matching, fn span -> span.failed)),
+      p50: percentile_value(durations, volume, 50),
+      p95: percentile_value(durations, volume, 95),
+      p99: percentile_value(durations, volume, 99)
+    }
+  end
+
+  pfn bin_anchor(base, filters : Filters, bin) do
+    let scoped =
+      {
+        query: filters.query,
+        errors_only: filters.errors_only,
+        min_duration: filters.min_duration,
+        facets: filters.facets,
+        time_range: DuringMillis(bin.lo, bin.hi)
+      }
+    "<a class=\"timeline-bin\" draggable=\"false\" href=\"" ++
+    base ++
+    filter_query(scoped, []) ++
+    "\" data-bin-start=\"" ++
+    int_to_string(bin.lo) ++
+    "\" data-bin-end=\"" ++
+    int_to_string(bin.hi) ++
+    "\" data-volume=\"" ++
+    int_to_string(bin.volume) ++
+    "\""
+  end
+
+  pfn timeline_bin(base, filters, bin, peak) do
+    let failed =
+      if bin.errors == 0 do
+        ""
+      else
+        "<span class=\"timeline-error\" style=\"height:" ++
+        int_to_string(Math.max_int(1, bin.errors * 100 / peak)) ++
+        "%\"></span>"
+      end
+    bin_anchor(base, filters, bin) ++
+    " data-errors=\"" ++
+    int_to_string(bin.errors) ++
+    "\" aria-label=\"" ++
+    int_to_string(bin.volume) ++
+    " requests, " ++
+    int_to_string(bin.errors) ++
+    " errors\"><span class=\"timeline-volume\" style=\"height:" ++
+    int_to_string(bin.volume * 100 / peak) ++
+    "%\"></span>" ++
+    failed ++
+    "</a>"
+  end
+
+  pfn latency_point(name, value, peak) do
+    "<span class=\"latency-point " ++
+    name ++
+    "\" style=\"bottom:" ++
+    int_to_string(value * 100 / peak) ++
+    "%\"></span>"
+  end
+
+  pfn latency_bin(base, filters, bin, peak) do
+    let anchor = bin_anchor(base, filters, bin)
+    match (bin.p50, bin.p95, bin.p99) do
+    (Some(median), Some(high), Some(top)) -> do
+      anchor ++
+      " data-p50=\"" ++
+      int_to_string(median) ++
+      "\" data-p95=\"" ++
+      int_to_string(high) ++
+      "\" data-p99=\"" ++
+      int_to_string(top) ++
+      "\" aria-label=\"p50 " ++
+      ms(median) ++
+      " · p95 " ++
+      ms(high) ++
+      " · p99 " ++
+      ms(top) ++
+      "\">" ++
+      latency_point("p99", top, peak) ++
+      latency_point("p95", high, peak) ++
+      latency_point("p50", median, peak) ++
+      "</a>"
+    end
+    _ -> anchor ++ " aria-label=\"No request samples\"></a>"
+    end
+  end
+
+  pfn timeline_frame(region, title, legend, max_label, min_label, lo, hi, bins_html) do
+    "<section class=\"panel request-timeline\" data-beacon-region=\"" ++
+    region ++
+    "\" aria-labelledby=\"beacon-" ++
+    region ++
+    "-title\">" ++
+    "<div class=\"panel-heading\"><h2 id=\"beacon-" ++
+    region ++
+    "-title\">" ++
+    title ++
+    "</h2>" ++
+    legend ++
+    "</div>" ++
+    "<div class=\"timeline-content\"><div class=\"timeline-axis\"><span>" ++
+    max_label ++
+    "</span><span>" ++
+    min_label ++
+    "</span></div>" ++
+    "<div class=\"timeline-main\"><div class=\"timeline-plot\" data-time-start=\"" ++
+    int_to_string(lo) ++
+    "\" data-time-end=\"" ++
+    int_to_string(hi) ++
+    "\" aria-label=\"Select a time range\">" ++
+    bins_html ++
+    "<div class=\"timeline-selection\" aria-hidden=\"true\" hidden></div></div>" ++
+    "<div class=\"timeline-labels\"><span data-timeline-label=\"" ++
+    int_to_string(lo) ++
+    "\">Start</span><span data-timeline-label=\"" ++
+    int_to_string(hi) ++
+    "\">End</span></div></div></div></section>"
+  end
+
+  pfn timelines(base, filters, requests, lo, hi) do
+    let width = Math.max_int(2, hi - lo + 1)
+    let count = Math.min_int(24, width / 2)
+    let bins =
+      List.map(
+        List.range(0, count),
+        fn index -> bucket(requests, lo + index * width / count, lo + (index + 1) * width / count - 1)
+      )
+    let volume_peak =
+      List.fold_left(
+        bins,
+        1,
+        fn (highest, bin) -> Math.max_int(highest, bin.volume)
+      )
+    let latency_peak =
+      List.fold_left(
+        bins,
+        1,
+        fn (highest, bin) -> Math.max_int(highest, Option.unwrap_or(bin.p99, 0))
+      )
+    let volume =
+      String.join(
+        List.map(bins, fn bin -> timeline_bin(base, filters, bin, volume_peak)),
+        ""
+      )
+    let latency =
+      String.join(
+        List.map(bins, fn bin -> latency_bin(base, filters, bin, latency_peak)),
+        ""
+      )
+    timeline_frame("timeline", "Request timeline", "<span class=\"timeline-key volume-key\">Requests</span><span class=\"timeline-key error-key\">Errors</span>", int_to_string(volume_peak), "0", lo, hi, volume) ++
+    timeline_frame("latency", "Latency timeline", "<span class=\"timeline-key p50\">p50</span><span class=\"timeline-key p95\">p95</span><span class=\"timeline-key p99\">p99</span>", ms(latency_peak), "0 ms", lo, hi, latency)
+  end
+
+  pfn attribute_label(base, filters, attribute) do
+    let (key, value) = entry_value(attribute)
+    let rendered =
+      match label_for(key) do
+      Some(label) -> facet_link(base, filters, key, value, label, "attribute-filter")
+      None -> Html.escape(value)
+      end
+    "<div><dt>" ++ Html.escape(key) ++ "</dt><dd>" ++ rendered ++ "</dd></div>"
+  end
+
+  pfn parent_depth(span : Beacon.Finished, spans, remaining) do
+    if remaining <= 0 do
+      0
+    else
+      match span.started.parent_id do
+      None -> 0
+      Some(id) -> do
+        match List.find(
+          spans,
+          fn candidate -> candidate.started.context.span_id == id
+        ) do
+        Some(parent) -> 1 + parent_depth(parent, spans, remaining - 1)
+        None -> 0
+        end
+      end
+      end
+    end
+  end
+
+  pfn span_component(span : Beacon.Finished) do
+    match value_on(span, "beacon.component") do
+    Some(name) -> do
+      let tone =
+        match name do
+        "Bastion" -> "bastion"
+        "Depot" -> "depot"
+        "Silo" -> "silo"
+        _ -> "local"
+        end
+      (tone, "<span class=\"span-component " ++ tone ++ "\">" ++ Html.escape(name) ++ "</span>")
+    end
+    None -> (if is_server(span) do "bastion" else "local" end, "")
+    end
+  end
+
+  -- Direct children are ordered by monotonic start time. Count their clipped union.
+  pfn self_time(span : Beacon.Finished, ordered) do
+    let start = span.started.start_ms
+    let finish = start + span.duration_ms
+    let parent = Some(span.started.context.span_id)
+    let (_, covered) =
+      List.fold_left(ordered, (start, 0), fn (covered, child) ->
+        let (through, total) = covered
+        if child.started.parent_id == parent do
+          do
+            let lo = Math.max_int(through, child.started.start_ms)
+            let hi = Math.min_int(finish, child.started.start_ms + child.duration_ms)
+            if hi > lo do (hi, total + hi - lo) else (through, total) end
+          end
+        else
+          (through, total)
+        end
+      )
+    span.duration_ms - covered
+  end
+
+  pfn children_by_parent(spans) do
+    List.fold_left(spans, Map.empty(), fn (children, span) ->
+      match span.started.parent_id do
+      Some(parent) -> do
+        let siblings = Map.get_or(children, parent, [], Map.str_cmp)
+        Map.insert(children, parent, Cons(span, siblings), Map.str_cmp)
+      end
+      None -> children
+      end
+    )
+  end
+
+  pfn span_end(span : Beacon.Finished) do
+    span.started.start_ms + span.duration_ms
+  end
+
+  -- Walk backwards from each parent completion. A later-finishing sibling wins
+  -- an overlap; the next step must finish by the selected sibling's start.
+  pfn critical_path(span : Beacon.Finished, children, seen : Set(String)) do
+    let id = span.started.context.span_id
+    let siblings = Map.get_or(children, id, [], Map.str_cmp)
+    let latest_first =
+      List.sort_by(
+        siblings,
+        fn (a, b) -> if span_end(a) == span_end(b) do a.started.start_ms <= b.started.start_ms else span_end(a) > span_end(b) end
+      )
+    let (_, path) =
+      List.fold_left(latest_first, (span_end(span), Set.insert(seen, id, Map.str_cmp)), fn (state, child) ->
+        let (cursor, selected) = state
+        if child.duration_ms > 0 && child.started.start_ms >= span.started.start_ms && span_end(child) <= cursor && !Set.contains(selected, child.started.context.span_id, Map.str_cmp) do
+          (child.started.start_ms, critical_path(child, children, selected))
+        else
+          state
+        end
+      )
+    path
+  end
+
+  pfn log_row(log : SpanLog, span_ids) do
+    let entry =
+      "<span class=\"log-level" ++
+      (if log.level == "error" do " log-error" else "" end) ++
+      "\">" ++
+      Html.escape(log.level) ++
+      "</span><span class=\"log-message\">" ++
+      Html.escape(log.message) ++
+      "</span>"
+    let content =
+      if Set.contains(span_ids, log.span_id, Map.str_cmp) do
+        "<a class=\"log-span-link\" href=\"#beacon-row-" ++
+        Html.escape_attr(log.span_id) ++
+        "\">" ++
+        entry ++
+        "</a>"
+      else
+        "<div class=\"log-entry\">" ++ entry ++ "</div>"
+      end
+    "<li data-log-level=\"" ++
+    Html.escape_attr(log.level) ++
+    "\">" ++
+    content ++
+    "</li>"
+  end
+
+  pfn log_list(logs, span_ids) do
+    "<ul class=\"span-logs\">" ++
+    String.join(List.map(logs, fn log -> log_row(log, span_ids)), "") ++
+    "</ul>"
+  end
+
+  pfn trace_log_section(logs : List(SpanLog), spans) do
+    let span_ids =
+      Set.from_list(
+        List.map(spans, fn span -> span.started.context.span_id),
+        Map.str_cmp
+      )
+    let levels =
+      Set.to_list(
+        Set.from_list(List.map(logs, fn log -> log.level), Map.str_cmp)
+      )
+    let options =
+      String.join(
+        List.map(
+          levels,
+          fn level -> "<option value=\"" ++ Html.escape_attr(level) ++ "\">" ++ Html.escape(level) ++ "</option>"
+        ),
+        ""
+      )
+    "<section class=\"trace-logs\" data-trace-logs><h2>Logs</h2>" ++
+    "<div class=\"log-filters\" hidden><label>Level<select id=\"beacon-log-level\"><option value=\"\">All levels</option>" ++
+    options ++
+    "</select></label><label>Message<input type=\"search\" id=\"beacon-log-message\" autocomplete=\"off\"></label></div>" ++
+    log_list(logs, span_ids) ++
+    "<p class=\"log-empty\" role=\"status\"" ++
+    (if List.is_empty(logs) do "" else " hidden" end) ++
+    ">No matching log entries.</p></section>"
+  end
+
+  pfn request_section(attributes, title, groups) do
+    let rows =
+      List.filter_map(attributes, fn attribute ->
+        let (key, value) = entry_value(attribute)
+        match List.find(groups, fn group -> do
+          let (prefix, _) = group
+          String.starts_with(key, prefix)
+        end) do
+        Some((prefix, caption)) -> do
+          let offset = String.byte_size(prefix)
+          let name = String.slice_bytes(key, offset, String.byte_size(key) - offset)
+          Some(
+            "<div><dt>" ++
+            Html.escape(caption ++ name) ++
+            "</dt><dd>" ++
+            Html.escape(value) ++
+            "</dd></div>"
+          )
+        end
+        None -> None
+        end
+      )
+    if List.is_empty(rows) do
+      ""
+    else
+      "<h4>" ++
+      title ++
+      "</h4><dl class=\"attributes\">" ++
+      String.join(rows, "") ++
+      "</dl>"
+    end
+  end
+
+  pfn span_inspector(base, filters, span : Beacon.Finished, id, label, own_time, logs) do
+    let parent =
+      match span.started.parent_id do
+      Some(value) -> "<div><dt>Parent span</dt><dd>" ++ Html.escape(value) ++ "</dd></div>"
+      None -> ""
+      end
+    let path = Beacon.RequestCapture.path_prefix()
+    let query = Beacon.RequestCapture.query_prefix()
+    let body = Beacon.RequestCapture.body_prefix()
+    let attributes =
+      List.filter(span.attributes, fn attribute ->
+        let (key, _) = entry_value(attribute)
+        !String.starts_with(key, path) && !String.starts_with(key, query) && !String.starts_with(key, body)
+      )
+    let request =
+      request_section(span.attributes, "URL parameters", [(path, "Path · "), (query, "Query · ")]) ++
+      request_section(span.attributes, "Body fields", [(body, "")])
+    "<aside class=\"span-inspector\" popover=\"auto\" role=\"dialog\" id=\"" ++ id ++ "\" aria-labelledby=\"" ++ id ++ "-title\"><header><h3 id=\"" ++ id ++ "-title\">" ++ label ++ "</h3><button type=\"button\" class=\"span-close\" popovertarget=\"" ++ id ++ "\" popovertargetaction=\"hide\" aria-label=\"Close span details\" autofocus>×</button></header>" ++ "<dl class=\"metrics span-timings\">" ++ metric("Duration", ms(span.duration_ms)) ++ metric("Self time", ms(own_time)) ++ "</dl>" ++ "<h4>Attributes</h4><dl class=\"attributes\"><div><dt>Span ID</dt><dd>" ++ Html.escape(span.started.context.span_id) ++ "</dd></div>" ++ parent ++ String.join(List.map(attributes, fn attr -> attribute_label(base, filters, attr)), "") ++ "</dl>" ++ request ++ (match logs do
+    Some(entries) -> do
+      let matching =
+        List.filter(
+          entries,
+          fn log -> log.span_id == span.started.context.span_id
+        )
+      "<section class=\"trace-logs\"><h4>Logs</h4>" ++
+      (if List.is_empty(matching) do "<p class=\"log-empty\">No matching log entries.</p>" else log_list(matching, Set.empty()) end) ++
+      "</section>"
+    end
+    None -> ""
+    end) ++ "</aside>"
+  end
+
+  pfn span_row(base, filters, span : Beacon.Finished, origin, width, depth, own_time, critical, logs) do
+    let offset = span.started.start_ms - origin
+    let left = offset * 10000 / width
+    let bar_width = span.duration_ms * 10000 / width
+    let (tone, component) = span_component(span)
+    let name = Html.escape(span.started.name)
+    let label = component ++ " <span class=\"span-name\">" ++ name ++ "</span>"
+    let failure = if span.failed do "<span class=\"span-error\">Error</span>" else "" end
+    let span_id = Html.escape_attr(span.started.context.span_id)
+    let panel_id = "beacon-span-" ++ span_id
+    let critical_row = if critical do " class=\"critical-span\"" else "" end
+    let critical_description = if critical do " aria-describedby=\"beacon-critical-key\"" else "" end
+    "<tr" ++
+    critical_row ++
+    " data-span-id=\"" ++
+    span_id ++
+    "\" data-offset-ms=\"" ++
+    int_to_string(offset) ++
+    "\" data-duration-ms=\"" ++
+    int_to_string(span.duration_ms) ++
+    "\" data-self-ms=\"" ++
+    int_to_string(own_time) ++
+    "\" id=\"beacon-row-" ++
+    span_id ++
+    "\"><td><div class=\"span-label\" style=\"--indent:" ++
+    int_to_string(depth) ++
+    "\">" ++
+    label ++
+    failure ++
+    "</div></td>" ++
+    "<td class=\"chart\"><button type=\"button\" class=\"span-track " ++
+    (if span.failed do "failed" else tone end) ++
+    "\" popovertarget=\"" ++
+    panel_id ++
+    "\" aria-label=\"Inspect span " ++
+    Html.escape_attr(span.started.name) ++
+    "\"" ++
+    critical_description ++
+    " style=\"--start:" ++
+    int_to_string(left) ++
+    ";--length:" ++
+    int_to_string(bar_width) ++
+    "\"></button>" ++
+    span_inspector(base, filters, span, panel_id, label, own_time, logs) ++
+    "</td><td class=\"duration\">" ++
+    ms(span.duration_ms) ++
+    "</td><td class=\"duration span-offset\">+" ++
+    ms(offset) ++
+    "</td></tr>"
+  end
+
+  pfn trace_overview(span : Beacon.Finished, count, elapsed) do
+    let status =
+      match value_on(span, "http.response.status_code") do
+      Some(code) -> metric("HTTP status", Html.escape(code))
+      None -> if span.failed do metric("Status", "Error") else "" end
+      end
+    "<p class=\"trace-operation\">" ++
+    Html.escape(span.started.name) ++
+    "</p><dl class=\"metrics trace-metrics\">" ++
+    metric("Elapsed", ms(elapsed)) ++
+    status ++
+    metric("Spans", int_to_string(count)) ++
+    "</dl>"
+  end
+
+  pfn detail(base, trace, spans, filters, logs) do
+    let matched = List.filter(spans, fn span -> span.started.context.trace_id == trace)
+    let head =
+      "<section class=\"panel waterfall\" data-beacon-region=\"detail\"><div class=\"panel-heading\"><a class=\"back\" href=\"" ++
+      base ++
+      filter_query(filters, []) ++
+      "\">← Recent traces</a>" ++
+      "<h2>Trace waterfall</h2><code class=\"trace-id\">" ++
+      Html.escape(trace) ++
+      "</code>"
+    match matched do
+    Nil -> do
+      head ++
+      "</div><p class=\"empty\" role=\"status\">Trace unavailable. It may have expired or been overwritten.</p></section>"
+    end
+    Cons(first, _) -> do
+      let trace_logs =
+        Option.map(
+          logs,
+          fn entries -> List.filter(entries, fn log -> log.trace_id == trace)
+        )
+      let origin =
+        List.fold_left(
+          matched,
+          first.started.start_ms,
+          fn (at, span) -> Math.min_int(at, span.started.start_ms)
+        )
+      let elapsed =
+        List.fold_left(
+          matched,
+          0,
+          fn (max_elapsed, span) -> Math.max_int(max_elapsed, span.started.start_ms - origin + span.duration_ms)
+        )
+      let width = Math.max_int(1, elapsed)
+      let ordered =
+        List.sort_by(
+          matched,
+          fn (a, b) -> if a.started.start_ms == b.started.start_ms do parent_depth(a, matched, 8) <= parent_depth(b, matched, 8) else a.started.start_ms < b.started.start_ms end
+        )
+      let request =
+        Option.unwrap_or(
+          List.find(ordered, is_server),
+          Option.unwrap_or(List.head_opt(ordered), first)
+        )
+      let retained =
+        Set.from_list(
+          List.map(matched, fn span -> span.started.context.span_id),
+          Map.str_cmp
+        )
+      let partial =
+        List.any(matched, fn span ->
+          match span.started.parent_id do
+          Some(id) -> !Set.contains(retained, id, Map.str_cmp)
+          None -> false
+          end
+        )
+      let partial_note =
+        if partial do
+          "<p class=\"partial-trace\">Partial trace · one or more parent spans are unavailable</p>"
+        else
+          ""
+        end
+      let critical = critical_path(request, children_by_parent(matched), Set.empty())
+      let midpoint = if elapsed > 1 do "<span>" ++ ms(elapsed / 2) ++ "</span>" else "" end
+      head ++ trace_overview(request, List.length(matched), elapsed) ++ partial_note ++ "<p class=\"critical-key\"><strong id=\"beacon-critical-key\">Inferred critical path</strong> <span>Based on span timing and parent relationships.</span></p></div>" ++ "<div class=\"table-scroll\"><table><thead><tr><th scope=\"col\">Span</th><th scope=\"col\" class=\"chart\" aria-label=\"Elapsed time\">" ++ "<div class=\"axis\"><span>0 ms</span>" ++ midpoint ++ "<span>" ++ ms(elapsed) ++ "</span></div>" ++ "</th><th scope=\"col\" class=\"span-numeric\">Duration</th><th scope=\"col\" class=\"span-numeric\">Start</th></tr></thead><tbody>" ++ String.join(List.map(ordered, fn span -> span_row(base, filters, span, origin, width, parent_depth(span, matched, 8), self_time(span, ordered), Set.contains(critical, span.started.context.span_id, Map.str_cmp), trace_logs)), "") ++ "</tbody></table></div>" ++ (match trace_logs do
+      Some(entries) -> trace_log_section(entries, matched)
+      None -> ""
+      end) ++ "</section>"
+    end
+    end
+  end
+
+  pfn explorer_tabs(base, filters, logs_active) do
+    let traces = if logs_active do "" else " aria-current=\"page\"" end
+    let logs = if logs_active do " aria-current=\"page\"" else "" end
+    "<nav class=\"explorer-tabs\" aria-label=\"Observability views\"><a" ++
+    traces ++
+    " href=\"" ++
+    base ++
+    filter_query(filters, []) ++
+    "\">Traces</a><a" ++
+    logs ++
+    " href=\"" ++
+    base ++
+    filter_query(filters, [("view", "logs")]) ++
+    "\">Logs</a></nav>"
+  end
+
+  pfn logs_form(base, filters : Filters, level, message) do
+    let levels = ["trace", "debug", "info", "warn", "error", "fatal"]
+    let options =
+      String.join(
+        List.map(
+          levels,
+          fn value -> "<option value=\"" ++ value ++ "\"" ++ (if level == value do " selected" else "" end) ++ ">" ++ value ++ "</option>"
+        ),
+        ""
+      )
+    "<form class=\"filters logs-search\" method=\"get\" action=\"" ++
+    base ++
+    "\"><input type=\"hidden\" name=\"view\" value=\"logs\">" ++
+    "<label>Level<select name=\"log_level\"><option value=\"\">All levels</option>" ++
+    options ++
+    "</select></label>" ++
+    "<label class=\"search\">Message<input type=\"search\" name=\"log_message\" value=\"" ++
+    Html.escape_attr(message) ++
+    "\" maxlength=\"160\"></label>" ++
+    time_picker(filters.time_range) ++
+    "<div class=\"actions\"><button type=\"submit\">Search</button></div>" ++
+    custom_times() ++
+    "</form>"
+  end
+
+  pfn logs_result_row(base, filters, retained, log : TimedLog) do
+    let entry = log.entry
+    let href =
+      base ++
+      filter_query(filters, [("trace", entry.trace_id)]) ++
+      "#beacon-row-" ++
+      Uri.encode(entry.span_id)
+    let link =
+      if Set.contains(retained, entry.trace_id ++ "/" ++ entry.span_id, Map.str_cmp) do
+        "<a href=\"" ++ href ++ "\">View span</a>"
+      else
+        "<span class=\"log-empty\">Span unavailable</span>"
+      end
+    let timestamp =
+      DateTime.format(
+        DateTime.from_timestamp(log.at_ms / 1000),
+        "%Y-%m-%d %H:%M:%S"
+      )
+    "<tr><td><time datetime=\"" ++
+    DateTime.format(DateTime.from_timestamp(log.at_ms / 1000), "%Y-%m-%dT%H:%M:%SZ") ++
+    "\">" ++
+    timestamp ++
+    "</time></td><td><span class=\"log-level" ++
+    (if entry.level == "error" do " log-error" else "" end) ++
+    "\">" ++
+    Html.escape(entry.level) ++
+    "</span></td><td>" ++
+    Html.escape(entry.message) ++
+    "</td><td>" ++
+    link ++
+    "</td></tr>"
+  end
+
+  doc """Render the Logs explorer results for the live transport."""
+  fn render_log_results(store : Beacon.Store.Store, base : String, filters : Filters, logs : Option(List(TimedLog))) do
+    let url = Html.escape_attr(base)
+    let body =
+      match logs do
+      None -> "<p class=\"empty\">Log source is off or unavailable.</p>"
+      Some(Nil) -> "<p class=\"empty\" role=\"status\">No matching log entries.</p>"
+      Some(entries) -> do
+        let retained =
+          Set.from_list(
+            List.map(
+              Beacon.Store.recent(store),
+              fn span -> span.started.context.trace_id ++ "/" ++ span.started.context.span_id
+            ),
+            Map.str_cmp
+          )
+        "<div class=\"table-scroll\"><table><thead><tr><th scope=\"col\">Time (UTC)</th><th scope=\"col\">Level</th><th scope=\"col\">Message</th><th scope=\"col\">Waterfall</th></tr></thead><tbody>" ++
+        String.join(List.map(List.take(entries, 100), fn log -> logs_result_row(url, filters, retained, log)), "") ++
+        "</tbody></table></div>" ++
+        (if List.length(entries) > 100 do "<p class=\"empty\">Showing the latest 100 matches. Narrow the time range or search to see earlier entries.</p>" else "" end)
+      end
+      end
+    "<div class=\"log-results\" data-beacon-region=\"log-results\">" ++
+    body ++
+    "</div>"
+  end
+
+  doc """Render the Logs explorer with the dashboard's time picker and live controls."""
+  fn render_logs_live(store : Beacon.Store.Store, base : String, filters : Filters, script : String, level : String, message : String, logs : Option(List(TimedLog))) do
+    let url = Html.escape_attr(base)
+    let body =
+      explorer_tabs(url, filters, true) ++
+      "<section class=\"panel\"><div class=\"panel-heading\"><h2>Logs</h2></div>" ++
+      logs_form(url, filters, level, message) ++
+      render_log_results(store, base, filters, logs) ++
+      "</section>"
+    dashboard_page(url, body, script)
+  end
+
+  pfn histogram_label(value) do
+    match value do
+    Some(120000) -> "> 60 s"
+    Some(bound) -> "≤ " ++ ms(bound)
+    None -> "—"
+    end
+  end
+
+  pfn decimal_rate(numerator, denominator) do
+    if denominator <= 0 do
+      "0.0"
+    else
+      do
+        let rounded = (numerator * 10 + denominator / 2) / denominator
+        int_to_string(rounded / 10) ++ "." ++ int_to_string(rounded % 10)
+      end
+    end
+  end
+
+  doc """Render one route's minute-resolution counters independently of sampled traces."""
+  fn render_route_metrics(route : String, summary : Beacon.RequestMetrics.Summary) do
+    "<section class=\"panel route-metrics\" data-beacon-region=\"route-metrics\"><div class=\"panel-heading\"><h2>Download requests</h2><code>" ++
+    Html.escape(route) ++
+    "</code></div><dl class=\"metrics\">" ++
+    metric("Requests", int_to_string(summary.requests)) ++
+    metric("Failed requests", int_to_string(summary.errors)) ++
+    metric("Requests/min", decimal_rate(summary.requests, summary.minutes)) ++
+    metric("Error rate", decimal_rate(summary.errors * 100, summary.requests) ++ "%") ++
+    metric("p50", histogram_label(summary.p50)) ++
+    metric("p95", histogram_label(summary.p95)) ++
+    "</dl><p>All download requests · minute buckets · 30-minute retention</p></section>"
+  end
+
+  doc """Render the trace dashboard with navigation to the companion Logs explorer."""
+  fn render_traces_live(store : Beacon.Store.Store, base : String, selected : Option(String), export_dropped : Int, filters : Filters, script : String, logs : Option(List(SpanLog)), route_metrics : String) do
+    let url = Html.escape_attr(base)
+    dashboard_page(
+      url,
+      explorer_tabs(url, filters, false) ++
+      route_metrics ++
+      content(store, url, selected, export_dropped, filters, true, logs),
+      script
+    )
+  end
+
+  pfn styles() do
+    """
+    /* Dark and light palette from the March documentation site. */
+    :root{color-scheme:dark;--bg:#07101a;--panel:#0c1928;--nav:#060d16;--line:#0f2438;--text:#cce5f5;--muted:#6b9bbe;--accent:oklch(63% 0.12 207);--accent-text:#020c18;--active:rgba(18,145,167,.15);--error:#ffad9c;--client:oklch(78% 0.09 265)}
+    @media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#f0f6fc;--panel:#ddeaf5;--nav:#e6f0f8;--line:#b5cce0;--text:#071828;--muted:#2e5c7c;--accent:oklch(37% 0.11 210);--accent-text:#fff;--active:rgba(14,91,130,.1);--error:#8a2c22;--client:oklch(36% 0.09 265)}}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}
+    a{color:inherit;text-decoration:none}a:hover{text-decoration:underline}button,input,select{font:inherit}:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+    .shell{width:min(calc(100% - 48px),1120px);margin-inline:auto}.top{border-bottom:1px solid var(--line);background:var(--nav)}.top .shell{height:49px;display:flex;align-items:center}
+    .brand{font:500 14px 'JetBrains Mono',ui-monospace,monospace;color:var(--accent)}main{padding-block:27px 54px}
+    h1,h2,p,dl,dd{margin:0}h1{font-size:24px;font-weight:620;letter-spacing:-.015em;margin-bottom:16px}h2{font-size:14px;font-weight:650}
+    .metrics{display:flex;flex-wrap:wrap;gap:10px 26px;padding:0 0 16px}.metric{display:flex;align-items:baseline;gap:8px}.metric dt{color:var(--muted);font-size:12px}.metric dd{font-size:13px;font-weight:620;font-variant-numeric:tabular-nums}
+    .panel{border:1px solid var(--line);border-radius:4px;overflow:hidden}.panel-heading{display:flex;align-items:baseline;gap:12px;padding:11px 14px;background:var(--nav)}
+    .live-controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;margin-left:auto;font-size:12px}.live-controls label{display:flex;align-items:center;gap:5px}
+    .live-controls input{margin:0}.live-controls select{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:3px;padding:4px}
+    .live-status{color:var(--muted);font:12px ui-monospace,monospace;min-width:9ch}.dashboard-heading{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:16px}.dashboard-heading h1{margin:0}
+    @media(max-width:600px){.live-controls{margin-left:0}}
+    .chips{display:flex;flex-wrap:wrap;gap:6px;padding:0 14px 10px}.chip,.facet-value{display:inline-flex;gap:7px;align-items:baseline;border:1px solid var(--line);border-radius:4px;background:var(--active);color:var(--text);padding:2px 7px;font-size:12px;overflow-wrap:anywhere}
+    .chip:hover,.facet-value:hover{border-color:var(--accent)}.facet-picker{margin:0;padding:7px 14px;border-top:1px solid var(--line)}.facet-picker summary{color:var(--accent);width:max-content}
+    .facet-picker dl{display:grid;gap:8px;margin-top:8px}.facet-picker dl>div{display:grid;grid-template-columns:9rem minmax(0,1fr);gap:8px}.facet-picker dt{color:var(--muted);font-size:12px}.facet-picker dd{display:flex;flex-wrap:wrap;gap:5px}
+    .request-timeline{margin-bottom:14px}.request-timeline .panel-heading{flex-wrap:wrap}.timeline-key{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)}
+    .timeline-key:before{content:'';width:8px;height:8px;background:var(--accent)}.timeline-key.error-key:before{background:var(--error)}
+    .timeline-content{display:flex;gap:8px;padding:11px 14px 8px;border-top:1px solid var(--line)}.timeline-axis{width:7ch;flex:none;white-space:nowrap;height:78px;display:flex;flex-direction:column;justify-content:space-between;color:var(--muted);text-align:right;font:11px ui-monospace,monospace}
+    .timeline-main{flex:1;min-width:0}.timeline-plot{position:relative;height:78px;display:flex;gap:1px;border-block:1px solid var(--line);background:linear-gradient(var(--line),var(--line)) center/100% 1px no-repeat;cursor:crosshair;touch-action:pan-y;user-select:none}
+    .timeline-bin{position:relative;flex:1;min-width:0;cursor:crosshair}.timeline-bin:hover,.timeline-bin:focus-visible{background:var(--active)}
+    .timeline-volume,.timeline-error{position:absolute;inset:auto 0 0;pointer-events:none;background:var(--accent)}.timeline-error{background:var(--error)}
+    .latency-point{position:absolute;left:50%;transform:translate(-50%,50%);pointer-events:none}.latency-point.p50,.timeline-key.p50:before{background:var(--accent);border-radius:50%}
+    .latency-point.p95,.timeline-key.p95:before{background:none;border:2px solid var(--client);border-radius:50%}
+    .latency-point.p99,.timeline-key.p99:before{background:none;border:1px solid var(--error)}
+    .latency-point.p50{width:5px;height:5px}.latency-point.p95{width:10px;height:10px}.latency-point.p99{width:15px;height:15px}
+    .timeline-bin.is-current{background:var(--active);box-shadow:inset 1px 0 var(--accent),inset -1px 0 var(--accent)}
+    .bucket-tooltip{position:fixed;z-index:8;pointer-events:none;max-width:calc(100vw - 16px);width:252px;padding:9px 11px;border:1px solid var(--muted);border-radius:4px;background:var(--panel);box-shadow:0 4px 15px #0004}
+    .bucket-tooltip p{font-size:12px;font-weight:650}.bucket-tooltip dl{display:grid;grid-template-columns:1fr 1fr;gap:2px 14px;margin-top:5px}.bucket-tooltip dl>div{display:flex;justify-content:space-between;gap:5px}.bucket-tooltip dt,.bucket-tooltip dd{font-size:11px}.bucket-tooltip dt{color:var(--muted)}.bucket-tooltip dd{font:500 11px ui-monospace,monospace;white-space:nowrap}
+    .timeline-selection{position:absolute;top:0;bottom:0;background:var(--active);border-inline:1px solid var(--accent);pointer-events:none}
+    .timeline-labels{display:flex;justify-content:space-between;margin-top:4px;color:var(--muted);font:11px ui-monospace,monospace}
+    .attribute-filter{color:var(--accent)}
+    .search{position:relative;min-width:0}.search>label{margin-bottom:4px}.panel:has(#beacon-query[aria-expanded=true]){overflow:visible}
+    .suggestions{position:absolute;z-index:2;inset:100% 0 auto;margin-top:3px;max-height:min(19rem,48vh);overflow:auto;border:1px solid var(--muted);border-radius:4px;background:var(--panel);box-shadow:0 7px 18px #0003}
+    .suggestion{display:flex;gap:8px;align-items:baseline;padding:6px 9px;cursor:pointer;overflow-wrap:anywhere}.suggestion[aria-selected=true],.suggestion:hover{background:var(--active)}
+    .suggestion span:first-child{color:var(--muted);font-size:12px}.suggestion code{font-size:12px;color:var(--text)}
+
+    .result-count{color:var(--muted);font-size:12px}.filters{display:flex;align-items:end;flex-wrap:wrap;gap:10px;padding:11px 14px;border-top:1px solid var(--line)}
+    .filters label{display:grid;gap:4px;color:var(--muted);font-size:12px}.search{flex:1 1 16rem}.minimum{width:9rem}.actions{display:flex;align-items:center;gap:12px;min-height:33px}
+    .filters input:not([type=checkbox]),.filters select{width:100%;min-height:32px;border:1px solid var(--line);border-radius:3px;background:var(--panel);color:var(--text);padding:5px 8px}
+    .range{min-width:9rem}.custom-times{display:flex;flex-wrap:wrap;flex:1 0 100%;gap:10px}.custom-times[hidden]{display:none}
+    .filters input::placeholder{color:var(--muted)}input[type=checkbox]{accent-color:var(--accent);margin:0}.filters .check{display:flex;align-items:center;gap:5px;white-space:nowrap}
+    .filters button{border:1px solid var(--line);border-radius:3px;background:var(--active);color:var(--text);padding:5px 9px;cursor:pointer}.filters button:hover{border-color:var(--accent)}.actions a,.back{color:var(--accent);font-size:12px}
+    .table-scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;text-align:left}th{color:var(--muted);background:var(--nav);font-size:12px;font-weight:560}
+    th,td{padding:8px 14px;border-top:1px solid var(--line)}tbody tr:hover{background:var(--panel)}.request{display:flex;align-items:baseline;gap:9px}.route{overflow-wrap:anywhere}
+    code,.verb,.outcome,.duration,.axis,.attributes{font-family:'JetBrains Mono',ui-monospace,monospace;font-variant-numeric:tabular-nums}.verb{color:var(--accent);font-size:11px;font-weight:650}
+    .trace-id{display:block;color:var(--muted);font-size:11px;overflow-wrap:anywhere;margin-top:2px}.outcome{font-size:12px}.outcome.failure{color:var(--error)}
+    .duration{text-align:right;white-space:nowrap;font-size:12px}.duration small{display:block;color:var(--muted);font-size:10px}th:last-child{text-align:right}
+    .span-error-summary{display:block;color:var(--error);font-size:11px}
+    .collection{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px 20px;padding-top:11px;color:var(--muted);font-size:12px}
+    .collection dl{display:flex;flex-wrap:wrap;gap:4px 14px}.collection dl div{display:flex;gap:5px}.collection dd{color:var(--text);font-variant-numeric:tabular-nums}
+    .waterfall .panel-heading{display:block}.back{display:inline-block;margin-bottom:6px}
+    .trace-operation{font-size:15px;font-weight:600;overflow-wrap:anywhere;margin-top:9px}.trace-metrics{padding:6px 0 0}
+    .waterfall table{min-width:620px;table-layout:fixed}.waterfall th:first-child{width:41%}.waterfall .chart{width:auto}
+    .waterfall td{vertical-align:top}.waterfall .chart{padding-inline:8px}.span-numeric{width:76px;text-align:right}
+    .axis{display:flex;justify-content:space-between;font-size:11px;gap:4px;white-space:nowrap}.axis span:nth-child(2):not(:last-child){position:absolute;left:50%;transform:translateX(-50%)}.axis{position:relative}
+    .span-label{padding-inline-start:calc(min(var(--indent),5)*12px);overflow-wrap:anywhere}
+    .span-track{width:100%;height:24px;display:block;position:relative;cursor:pointer;padding:0;background:linear-gradient(var(--line),var(--line)) center/1px 100% no-repeat;border:0;border-inline:1px solid var(--line)}
+    .span-track:before{content:'';position:absolute;top:7px;height:9px;left:min(calc(var(--start) * .01%),calc(100% - 2px));width:max(2px,calc(var(--length) * .01%));border-radius:2px;background:var(--span-color,var(--muted))}
+    .partial-trace{font-size:12px;color:var(--muted);margin-top:6px}
+    .critical-key{display:flex;align-items:baseline;gap:3px 9px;flex-wrap:wrap;margin-top:6px;color:var(--muted);font-size:12px}
+    .critical-key strong{color:var(--text);font-weight:650}.critical-key strong:before{content:'';display:inline-block;width:2px;height:9px;margin-right:7px;background:var(--accent)}
+    .critical-span td:first-child{box-shadow:inset 2px 0 var(--accent)}
+    .waterfall tr:not(.critical-span) .span-track:before{opacity:.6}
+    .waterfall tr:not(.critical-span) .span-track:is(:hover,:focus-visible):before,.waterfall tr:has(.span-inspector:popover-open) .span-track:before{opacity:1}
+    .span-track:hover,.waterfall tr:has(.span-inspector:popover-open){background-color:var(--active)}
+    .waterfall tr:has(.span-inspector:popover-open) .span-track:before{outline:1px solid var(--text);outline-offset:2px}
+    .bastion{--span-color:var(--accent)}.depot{--span-color:var(--client)}.silo{--span-color:var(--text)}.span-track.failed{--span-color:var(--error)}
+    .span-component,.span-error{color:var(--span-color,var(--muted));font-size:11px;margin-right:6px;white-space:nowrap}.span-error{color:var(--error);margin-left:7px;margin-right:0}.span-offset{color:var(--muted)}
+    .span-inspector{position:fixed;inset:0 0 0 auto;margin:0;width:330px;max-width:100%;max-height:none;overflow:auto;padding:18px;background:var(--panel);color:var(--text);border:0;border-inline-start:1px solid var(--line)}
+    .span-inspector header{display:flex;align-items:flex-start;gap:8px;justify-content:space-between}
+    .span-inspector h3,.span-inspector h4{margin:0;overflow-wrap:anywhere}.span-inspector h3{font-size:15px}.span-inspector h4{font-size:13px}
+    .span-close{flex:none;cursor:pointer;color:var(--text);background:var(--nav);border:1px solid var(--line);border-radius:3px;width:28px;height:28px;padding:0}
+    .route-metrics{margin-bottom:14px}.route-metrics .panel-heading{flex-wrap:wrap}.route-metrics .panel-heading code{color:var(--muted);font-size:11px;overflow-wrap:anywhere}
+    .route-metrics .metrics{padding:9px 14px 0}.route-metrics p{color:var(--muted);font-size:11px;padding:4px 14px 9px}
+    .explorer-tabs{display:flex;gap:18px;margin-bottom:14px;border-bottom:1px solid var(--line)}.explorer-tabs a{padding:5px 0;color:var(--muted)}.explorer-tabs a[aria-current]{color:var(--text);box-shadow:inset 0 -2px var(--accent)}
+    .log-results td:first-child,.log-results td:last-child{white-space:nowrap}.log-results td:first-child{font:12px ui-monospace,monospace;color:var(--muted)}.log-results td:last-child{text-align:right}.log-results td:nth-child(3){overflow-wrap:anywhere}.log-results a{color:var(--accent)}
+    .trace-logs{padding:10px 14px;border-top:1px solid var(--line)}.span-inspector .trace-logs{margin-top:12px;padding-inline:0}
+    .log-filters{display:flex;flex-wrap:wrap;align-items:end;gap:9px 12px;margin-top:8px}.log-filters[hidden]{display:none}
+    .log-filters label{display:grid;gap:3px;color:var(--muted);font-size:12px}.log-filters label:last-child{flex:1;min-width:min(100%,13rem);max-width:26rem}
+    .log-filters :is(input,select){min-height:32px;padding:4px 8px;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:3px}
+    .span-logs{list-style:none;margin:6px 0 0;padding:0}.span-logs li{overflow-wrap:anywhere}
+    .log-entry,.log-span-link{display:grid;grid-template-columns:8ch minmax(0,1fr);align-items:baseline;column-gap:10px;padding:4px 0}.log-span-link:hover .log-message{text-decoration:underline}
+    .waterfall tr:target{background:var(--active)}
+    .log-level{color:var(--muted);font:11px ui-monospace,monospace}.log-level.log-error{color:var(--error)}.log-empty{color:var(--muted);font-size:12px;margin-top:5px}
+    .span-timings{padding:12px 0;margin-bottom:12px;border-block-end:1px solid var(--line);gap:6px 18px}.span-inspector .attributes{overflow-wrap:anywhere}
+    @media(min-width:1024px){body:has(.span-inspector:popover-open) main.shell{width:min(calc(100% - 378px),1120px);margin-inline-start:max(24px,calc((100% - 1450px)/2))}}
+    @media(max-width:1023px){.span-inspector{inset:auto 0 0;width:100%;max-height:55vh;border:0;border-top:1px solid var(--muted)}}
+    details{margin-left:calc(min(var(--indent),5)*12px);overflow-wrap:anywhere}summary{cursor:pointer;font-size:13px}summary::marker{color:var(--muted)}
+    .attributes{margin-top:6px;color:var(--muted);font-size:11px}.attributes div+div{margin-top:4px}.attributes dd{color:var(--text)}.empty{padding:16px 14px;color:var(--muted);border-top:1px solid var(--line)}
+    @media(max-width:600px){.shell{width:calc(100% - 24px)}main{padding-top:21px}.metrics{gap:5px 16px}th,td{padding:7px 9px}.request{flex-wrap:wrap;gap:3px}}
+    """
+  end
+
+  doc """Render a standalone, server-rendered dashboard behind application authorization."""
+  fn render(store : Beacon.Store.Store, base : String, selected : Option(String), export_dropped : Int) : String do
+    render_filtered(
+      store,
+      base,
+      selected,
+      export_dropped,
+      {
+        query: "",
+        errors_only: false,
+        min_duration: 0,
+        time_range: LastMinutes(30),
+        facets: []
+      }
+    )
+  end
+
+  pfn content(store, url, selected, export_dropped, filters, include_form, logs) do
+    let spans = Beacon.Store.recent(store)
+    match selected do
+    Some(trace) -> detail(url, trace, spans, filters, logs)
+    None -> do
+      let now = Result.unwrap_or(System.now_ms(), 0)
+      let (lo, hi) = range_bounds(filters.time_range, now)
+      let requests =
+        List.reverse(
+          List.filter(
+            spans,
+            fn span -> is_server(span) && span.started.wall_ms >= lo && span.started.wall_ms <= hi
+          )
+        )
+      let ids =
+        Set.from_list(
+          List.map(requests, fn request -> request.started.context.trace_id),
+          Map.str_cmp
+        )
+      let in_range =
+        List.filter(
+          spans,
+          fn span -> Set.contains(ids, span.started.context.trace_id, Map.str_cmp)
+        )
+      let traces = spans_by_trace(in_range)
+      let matches = matching_requests(requests, traces, filters)
+      summary(requests) ++
+      timelines(url, filters, matches, lo, hi) ++
+      listing(url, requests, matches, in_range, traces, filters, include_form) ++
+      collection(store, export_dropped)
+    end
+    end
+  end
+
+  doc """Render the filtered dashboard without a live transport."""
+  fn render_filtered(store : Beacon.Store.Store, base : String, selected : Option(String), export_dropped : Int, filters : Filters) : String do
+    render_live(store, base, selected, export_dropped, filters, "")
+  end
+
+  doc """Render the replaceable regions sent on the live connection. The filter form stays in the page."""
+  fn render_update(store : Beacon.Store.Store, base : String, selected : Option(String), export_dropped : Int, filters : Filters) : String do
+    render_update_with_logs(
+      store,
+      base,
+      selected,
+      export_dropped,
+      filters,
+      None
+    )
+  end
+
+  doc """Render a live update with optional logs supplied by the application."""
+  fn render_update_with_logs(store : Beacon.Store.Store, base : String, selected : Option(String), export_dropped : Int, filters : Filters, logs : Option(List(SpanLog))) : String do
+    content(
+      store,
+      Html.escape_attr(base),
+      selected,
+      export_dropped,
+      filters,
+      false,
+      logs
+    )
+  end
+
+  doc """Render the dashboard with an optional, application-served live client script."""
+  fn render_live(store : Beacon.Store.Store, base : String, selected : Option(String), export_dropped : Int, filters : Filters, script : String) : String do
+    render_live_with_logs(
+      store,
+      base,
+      selected,
+      export_dropped,
+      filters,
+      script,
+      None
+    )
+  end
+
+  doc """Render the dashboard with optional app-supplied logs. None hides logs. With Some, a trace shows its logs and each span inspector shows only that span's entries."""
+  fn render_live_with_logs(store : Beacon.Store.Store, base : String, selected : Option(String), export_dropped : Int, filters : Filters, script : String, logs : Option(List(SpanLog))) : String do
+    let url = Html.escape_attr(base)
+    let body = content(store, url, selected, export_dropped, filters, true, logs)
+    dashboard_page(url, body, script)
+  end
+
+  pfn dashboard_page(url, body, script) do
+    let client =
+      if script == "" do
+        ""
+      else
+        "<script defer src=\"" ++ Html.escape_attr(script) ++ "\"></script>"
+      end
+    let controls =
+      if script == "" do
+        ""
+      else
+        "<div class=\"live-controls\"><label><input type=\"checkbox\" id=\"beacon-live-enabled\">Live updates</label>" ++
+        "<label>Refresh interval <select id=\"beacon-live-interval\"><option value=\"1000\">1 second</option>" ++
+        "<option value=\"2000\" selected>2 seconds</option><option value=\"5000\">5 seconds</option>" ++
+        "<option value=\"10000\">10 seconds</option><option value=\"30000\">30 seconds</option></select></label>" ++
+        "<span class=\"live-status\" id=\"beacon-live-status\" role=\"status\">Paused</span></div>"
+      end
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" ++
+    "<title>Beacon · Observability</title><style>" ++
+    styles() ++
+    "</style>" ++
+    client ++
+    "</head><body>" ++
+    "<header class=\"top\"><div class=\"shell\"><a class=\"brand\" href=\"" ++
+    url ++
+    "\">Beacon</a></div></header>" ++
+    "<main class=\"shell\">" ++
+    "<div class=\"dashboard-heading\"><h1>Observability</h1>" ++
+    controls ++
+    "</div>" ++
+    body ++
+    "</main></body></html>"
+  end
+
+end

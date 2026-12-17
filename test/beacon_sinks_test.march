@@ -1,0 +1,687 @@
+mod BeaconSinksTest do
+
+  needs IO.Clock
+  needs IO.Mut
+  needs IO.Random
+
+  pfn sample(label) do
+    match Beacon.start(None, label, Beacon.Server) do
+    Some(started) -> Beacon.finish(started, false, [])
+    None -> panic("could not start fixture span")
+    end
+  end
+
+  pfn timed_child(parent : Beacon.Started, name, offset, duration) do
+    let seed = sample(name)
+    {
+      started: {
+        context: { trace_id: parent.context.trace_id, span_id: seed.started.context.span_id, sampled: true },
+        parent_id: Some(parent.context.span_id),
+        name: name,
+        kind: Beacon.Client,
+        wall_ms: parent.wall_ms + offset,
+        start_ms: parent.start_ms + offset
+      },
+      failed: false,
+      duration_ms: duration,
+      attributes: []
+    }
+  end
+
+  describe "span sinks" do
+    test "trace propagation preserves valid vendor state and drops malformed state" do
+      let parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      let remote = Beacon.Propagation.parse(parent, " vendor=one, 1tenant@system=two ")
+      match remote do
+      Some(received) -> do
+        assert received.tracestate == Some("vendor=one,1tenant@system=two")
+        assert List.length(Beacon.Propagation.headers(received.context, received.tracestate)) == 2
+      end
+      None -> panic("expected valid trace context")
+      end
+      let invalid = Beacon.Propagation.parse(parent, "vendor=one,vendor=two")
+      match invalid do
+      Some(received) -> assert Option.is_none(received.tracestate)
+      None -> panic("malformed state discarded a valid parent")
+      end
+    end
+    test "route metrics count requests independently of trace sampling" do
+      let counters = Beacon.RequestMetrics.open("beacon:test:download-metrics")
+      let _ = Beacon.RequestMetrics.record(counters, 4, false)
+      let _ = Beacon.RequestMetrics.record(counters, 44, false)
+      let _ = Beacon.RequestMetrics.record(counters, 62000, true)
+      let now = Result.unwrap_or(System.now_ms(), 0)
+      let summary = Beacon.RequestMetrics.summarize(counters, now - 60000, now)
+      assert summary.requests == 3
+      assert summary.errors == 1
+      assert summary.p50 == Some(50)
+      assert summary.p95 == Some(120000)
+      let old = Beacon.RequestMetrics.summarize(counters, now - 3600000, now - 1801000)
+      assert old.requests == 0
+    end
+    test "partial traces show when a span's parent is unavailable" do
+      let store = Beacon.Store.open("beacon:test:partial")
+      let root = sample("GET /partial")
+      let child = timed_child(root.started, "retained child", 0, 1)
+      let _ = Beacon.Store.record(store, child)
+      let partial =
+        Beacon.Dashboard.render(
+          store,
+          "/admin/observability",
+          Some(root.started.context.trace_id),
+          0
+        )
+      assert String.contains(partial, "Partial trace")
+      let _ = Beacon.Store.record(store, root)
+      let complete =
+        Beacon.Dashboard.render(
+          store,
+          "/admin/observability",
+          Some(root.started.context.trace_id),
+          0
+        )
+      assert !String.contains(complete, "Partial trace")
+    end
+    test "export flush reports when pending spans have been processed" do
+      let store = Beacon.Store.open("beacon:test:flush")
+      let control : Vault(Int) = Authority.must(Vault.open("beacon:test:flush-control"))
+      assert Beacon.Otlp.flush(store, control, 0)
+      let _ = Beacon.Store.record(store, sample("GET /flush"))
+      assert !Beacon.Otlp.flush(store, control, 0)
+      let _ = Vault.set(control, "cursor", Beacon.Store.latest(store))
+      assert Beacon.Otlp.flush(store, control, 0)
+    end
+    test "with_span returns both Result variants and records failed child spans" do
+      let store = Beacon.Store.open("beacon:test:with-span")
+      let root = sample("GET /download")
+      let parent = Some(root.started.context)
+      let emit = fn span -> Beacon.Store.record(store, span)
+      let attributes = [Beacon.Text("counter", "downloads")]
+      let success =
+        Beacon.with_span(parent, "credit download", Beacon.Internal, attributes, emit, fn context ->
+          match context do
+          Some(child) -> Ok(child.trace_id)
+          None -> Err("missing_context")
+          end
+        )
+      let failure =
+        Beacon.with_span(
+          parent,
+          "credit dependency",
+          Beacon.Internal,
+          attributes,
+          emit,
+          fn _ -> Err("lookup_failed")
+        )
+      assert success == Ok(root.started.context.trace_id)
+      assert failure == Err("lookup_failed")
+      let spans = Beacon.Store.recent(store)
+      assert List.length(spans) == 2
+      assert List.any(spans, fn span -> span.started.name == "credit download" && !span.failed)
+      assert List.any(spans, fn span -> span.started.name == "credit dependency" && span.failed)
+      assert List.all(spans, fn span -> span.started.parent_id == Some(root.started.context.span_id) && String.contains(Beacon.span_json(span), "downloads"))
+    end
+    test "with_span records a panic and raises it again" do
+      let store = Beacon.Store.open("beacon:test:span-panic")
+      let outcome =
+        __try_call_val(fn _ ->
+          let result : Result(Int, String) =
+            Beacon.with_span(
+              None,
+              "panic operation",
+              Beacon.Internal,
+              [],
+              fn span -> Beacon.Store.record(store, span),
+              fn _ -> panic("test operation panic")
+            )
+          result
+        )
+      let original : Result(Result(Int, String), String) = __try_call_val(fn _ -> panic("test operation panic"))
+      assert outcome == original
+      let spans = Beacon.Store.recent(store)
+      assert List.length(spans) == 1
+      assert List.any(spans, fn span -> span.failed && String.contains(Beacon.span_json(span), "error.type"))
+    end
+    test "with_span runs the operation without emitting for an unsampled parent" do
+      let store = Beacon.Store.open("beacon:test:with-span-unsampled")
+      let root = sample("GET /download")
+      let parent =
+        {
+          trace_id: root.started.context.trace_id,
+          span_id: root.started.context.span_id,
+          sampled: false
+        }
+      let outcome =
+        Beacon.with_span(
+          Some(parent),
+          "credit download",
+          Beacon.Internal,
+          [],
+          fn span -> Beacon.Store.record(store, span),
+          fn ctx -> if Option.is_none(ctx) do Ok(42) else Err("unexpected_context") end
+        )
+      assert outcome == Ok(42)
+      assert List.is_empty(Beacon.Store.recent(store))
+    end
+    test "bounds retained spans and reports skipped export entries" do
+      let store = Beacon.Store.open("beacon:test:ring")
+      let size = Beacon.Store.capacity()
+      let span = sample("release lookup")
+      let _ =
+        List.each(
+          List.range(0, size + 2),
+          fn _ -> Beacon.Store.record(store, span)
+        )
+      let batch = Beacon.Store.after(store, 0, 4)
+      assert List.length(Beacon.Store.recent(store)) == size
+      assert batch.skipped == 2
+      assert batch.cursor == 6
+      assert List.length(batch.spans) == 4
+    end
+    test "renders escaped span labels and includes the trace in OTLP JSON" do
+      let store = Beacon.Store.open("beacon:test:escaping")
+      let span = sample("<traced & visible>")
+      let _ = Beacon.Store.record(store, span)
+      let trace_id = span.started.context.trace_id
+      let html =
+        Beacon.Dashboard.render(
+          store,
+          "/admin/observability",
+          Some(trace_id),
+          0
+        )
+      let payload = Beacon.Otlp.payload("forgepm-test", [span])
+      assert String.contains(html, "&lt;traced &amp; visible&gt;")
+      assert !String.contains(html, "<traced & visible>")
+      assert String.contains(payload, trace_id)
+      assert String.contains(payload, "forgepm-test")
+    end
+    test "finds the failed counter on HTTP 200 without matching another span's failure" do
+      let store = Beacon.Store.open("beacon:test:failed-span-search")
+      let counter = "forgepm.download_counter"
+      let failed = sample("GET /counter-failed")
+      let unrelated = sample("GET /unrelated-failure")
+      let successful = sample("GET /download-ok")
+      let _ =
+        List.each(
+          [failed, unrelated, successful],
+          fn request -> Beacon.Store.record(store, { started: request.started, duration_ms: 80, failed: false, attributes: [Beacon.Integer("http.response.status_code", 200)] })
+        )
+      let failed_child = timed_child(failed.started, counter, 10, 5)
+      let other_child = timed_child(unrelated.started, "GetObject", 15, 5)
+      let _ =
+        List.each(
+          [failed_child, other_child],
+          fn span -> Beacon.Store.record(store, { started: span.started, duration_ms: span.duration_ms, failed: true, attributes: [] })
+        )
+      let _ =
+        Beacon.Store.record(
+          store,
+          timed_child(unrelated.started, counter, 10, 5)
+        )
+      let _ =
+        Beacon.Store.record(
+          store,
+          timed_child(successful.started, counter, 10, 5)
+        )
+      let render =
+        fn (query, errors_only, facets) -> Beacon.Dashboard.render_filtered(store, "/admin/observability", None, 0, { query: query, errors_only: errors_only, min_duration: 0, time_range: Beacon.Dashboard.LastMinutes(30), facets: facets })
+      let matches =
+        render(
+          "",
+          false,
+          [("http.response.status_code", "200"), ("span.failed.name", counter)]
+        )
+      assert String.contains(matches, "1 of 3")
+      assert String.contains(matches, "&amp;trace=" ++ failed.started.context.trace_id)
+      assert !String.contains(matches, "&amp;trace=" ++ unrelated.started.context.trace_id)
+      assert !String.contains(matches, "&amp;trace=" ++ successful.started.context.trace_id)
+      assert String.contains(matches, ">200</a><small class=\"span-error-summary\">Span error</small>")
+      assert String.contains(matches, "Remove Failed span: " ++ counter)
+      assert String.contains(render("", true, []), "2 of 3")
+      assert String.contains(render("DOWNLOAD_COUNTER", false, []), "3 of 3")
+    end
+    test "filters by operation, errors, and duration" do
+      let store = Beacon.Store.open("beacon:test:filters")
+      let span = sample("GET /packages/example")
+      let _ = Beacon.Store.record(store, span)
+      let hit =
+        Beacon.Dashboard.render_filtered(
+          store,
+          "/admin/observability",
+          None,
+          0,
+          {
+            query: "PACKAGES",
+            errors_only: false,
+            min_duration: 0,
+            time_range: Beacon.Dashboard.LastMinutes(30),
+            facets: []
+          }
+        )
+      let errors =
+        Beacon.Dashboard.render_filtered(
+          store,
+          "/admin/observability",
+          None,
+          0,
+          {
+            query: "",
+            errors_only: true,
+            min_duration: 0,
+            time_range: Beacon.Dashboard.LastMinutes(30),
+            facets: []
+          }
+        )
+      let slow =
+        Beacon.Dashboard.render_filtered(
+          store,
+          "/admin/observability",
+          None,
+          0,
+          {
+            query: "",
+            errors_only: false,
+            min_duration: span.duration_ms + 1,
+            time_range: Beacon.Dashboard.LastMinutes(30),
+            facets: []
+          }
+        )
+      assert String.contains(hit, "?q=PACKAGES&amp;trace=")
+      assert String.contains(errors, "No traces match these filters.")
+      assert String.contains(slow, "No traces match these filters.")
+      let filter =
+        {
+          query: "",
+          errors_only: false,
+          min_duration: 0,
+          time_range: Beacon.Dashboard.LastMinutes(30),
+          facets: [("span.kind", "server")]
+        }
+      let matching =
+        Beacon.Dashboard.render_filtered(
+          store,
+          "/admin/observability",
+          None,
+          0,
+          filter
+        )
+      assert String.contains(matching, "Remove Span kind: server")
+      assert String.contains(matching, "1 of 1")
+      let missing_filter =
+        {
+          query: "",
+          errors_only: false,
+          min_duration: 0,
+          time_range: Beacon.Dashboard.LastMinutes(30),
+          facets: [("span.kind", "client")]
+        }
+      let missing =
+        Beacon.Dashboard.render_filtered(
+          store,
+          "/admin/observability",
+          None,
+          0,
+          missing_filter
+        )
+      assert String.contains(missing, "No traces match these filters.")
+    end
+    test "intersects the fixed time range with the facet filters" do
+      let store = Beacon.Store.open("beacon:test:time-range")
+      let span = sample("GET /packages/example")
+      let _ = Beacon.Store.record(store, span)
+      let at = span.started.wall_ms
+      let range =
+        Beacon.Dashboard.parse_time_range(
+          "custom",
+          int_to_string(at - 1000),
+          int_to_string(at + 1000)
+        )
+      let later =
+        Beacon.Dashboard.parse_time_range(
+          "custom",
+          int_to_string(at + 1000),
+          int_to_string(at + 2000)
+        )
+      let inside =
+        Beacon.Dashboard.render_filtered(
+          store,
+          "/admin/observability",
+          None,
+          0,
+          {
+            query: "",
+            errors_only: false,
+            min_duration: 0,
+            time_range: range,
+            facets: [("span.kind", "server")]
+          }
+        )
+      let outside =
+        Beacon.Dashboard.render_filtered(
+          store,
+          "/admin/observability",
+          None,
+          0,
+          {
+            query: "",
+            errors_only: false,
+            min_duration: 0,
+            time_range: later,
+            facets: [("span.kind", "server")]
+          }
+        )
+      assert String.contains(inside, "1 of 1")
+      assert String.contains(inside, "range=custom&amp;from=")
+      assert String.contains(outside, "No traces in this time range.")
+    end
+    test "counts errors in the timeline and keeps chips on bucket links" do
+      let store = Beacon.Store.open("beacon:test:timeline")
+      let seed = sample("GET /packages/example")
+      let failed =
+        {
+          started: seed.started,
+          duration_ms: seed.duration_ms,
+          failed: true,
+          attributes: [Beacon.Text("http.request.method", "GET")]
+        }
+      let _ = Beacon.Store.record(store, failed)
+      let _ = Beacon.Store.record(store, sample("POST /unmatched"))
+      let at = seed.started.wall_ms
+      let filters =
+        {
+          query: "",
+          errors_only: false,
+          min_duration: 0,
+          time_range: Beacon.Dashboard.parse_time_range("custom", int_to_string(at - 1000), int_to_string(at + 1000)),
+          facets: [("http.request.method", "GET")]
+        }
+      let html =
+        Beacon.Dashboard.render_filtered(
+          store,
+          "/admin/observability",
+          None,
+          0,
+          filters
+        )
+      assert String.contains(html, "data-volume=\"1\" data-errors=\"1\"")
+      assert !String.contains(html, "data-volume=\"2\"")
+      assert String.contains(html, "http.request.method=GET")
+    end
+    test "cross-trace log results link only to retained spans and keep the time range" do
+      let store = Beacon.Store.open("beacon:test:logs-explorer")
+      let kept = sample("GET /kept")
+      let expired = sample("GET /expired")
+      let _ = Beacon.Store.record(store, kept)
+      let logs =
+        [
+          {
+            at_ms: 1797444000000,
+            entry: {
+              trace_id: kept.started.context.trace_id,
+              span_id: kept.started.context.span_id,
+              level: "error",
+              message: "<counter failed>"
+            }
+          },
+          {
+            at_ms: 1797443990000,
+            entry: {
+              trace_id: expired.started.context.trace_id,
+              span_id: expired.started.context.span_id,
+              level: "info",
+              message: "request completed"
+            }
+          }
+        ]
+      let filters =
+        {
+          query: "",
+          errors_only: false,
+          min_duration: 0,
+          time_range: Beacon.Dashboard.LastMinutes(5),
+          facets: []
+        }
+      let html =
+        Beacon.Dashboard.render_logs_live(
+          store,
+          "/admin/observability",
+          filters,
+          "/beacon.js",
+          "error",
+          "counter",
+          Some(logs)
+        )
+      assert String.contains(html, "range=5m&amp;trace=" ++ kept.started.context.trace_id ++ "#beacon-row-" ++ kept.started.context.span_id)
+      assert !String.contains(html, "trace=" ++ expired.started.context.trace_id)
+      assert String.contains(html, "Span unavailable")
+      assert String.contains(html, "name=\"log_message\" value=\"counter\"")
+      assert String.contains(html, "<option value=\"error\" selected>")
+      assert String.contains(html, "&lt;counter failed&gt;")
+    end
+    test "optional JSONL entries are scoped to the trace and selected span and escaped" do
+      let store = Beacon.Store.open("beacon:test:span-logs")
+      let root = sample("GET /download")
+      let child = timed_child(root.started, "download counter", 0, 0)
+      let _ = Beacon.Store.record(store, root)
+      let _ = Beacon.Store.record(store, child)
+      let trace_id = root.started.context.trace_id
+      let logs =
+        [
+          {
+            trace_id: trace_id,
+            span_id: root.started.context.span_id,
+            level: "info",
+            message: "request completed"
+          },
+          {
+            trace_id: trace_id,
+            span_id: child.started.context.span_id,
+            level: "error",
+            message: "<counter failed>"
+          },
+          {
+            trace_id: "other",
+            span_id: child.started.context.span_id,
+            level: "error",
+            message: "unrelated log"
+          }
+        ]
+      let filters =
+        {
+          query: "",
+          errors_only: false,
+          min_duration: 0,
+          time_range: Beacon.Dashboard.LastMinutes(30),
+          facets: []
+        }
+      let html =
+        Beacon.Dashboard.render_live_with_logs(
+          store,
+          "/admin/observability",
+          Some(trace_id),
+          0,
+          filters,
+          "",
+          Some(logs)
+        )
+      let child_panel =
+        String.split(
+          html,
+          "id=\"beacon-span-" ++ child.started.context.span_id ++ "\""
+        )
+      let details = Option.unwrap_or(List.head_opt(List.drop(child_panel, 1)), "")
+      let inspector = Option.unwrap_or(List.head_opt(String.split(details, "</aside>")), "")
+      assert String.contains(inspector, "&lt;counter failed&gt;")
+      assert !String.contains(inspector, "request completed")
+      assert !String.contains(html, "unrelated log")
+      assert String.contains(html, "<h2>Logs</h2>")
+      assert String.contains(html, "href=\"#beacon-row-" ++ child.started.context.span_id ++ "\"")
+      assert String.contains(html, "id=\"beacon-row-" ++ child.started.context.span_id ++ "\"")
+      assert String.contains(html, "<option value=\"error\">error</option>")
+      assert String.contains(html, "data-log-level=\"info\"")
+      assert !String.contains(inspector, "log-span-link")
+      let off =
+        Beacon.Dashboard.render(
+          store,
+          "/admin/observability",
+          Some(trace_id),
+          0
+        )
+      assert !String.contains(off, "<h2>Logs</h2>")
+    end
+    test "waterfall positions child spans and counts overlapping time once" do
+      let store = Beacon.Store.open("beacon:test:waterfall")
+      let request = sample("GET /download")
+      let root = request.started
+      let storage = sample("GetObject")
+      let child = storage.started
+      let _ =
+        Beacon.Store.record(
+          store,
+          {
+            started: {
+              context: { trace_id: root.context.trace_id, span_id: child.context.span_id, sampled: true },
+              parent_id: Some(root.context.span_id),
+              name: child.name,
+              kind: Beacon.Client,
+              wall_ms: root.wall_ms - 50,
+              start_ms: root.start_ms + 25
+            },
+            duration_ms: 50,
+            failed: false,
+            attributes: [Beacon.Text("beacon.component", "Silo")]
+          }
+        )
+      let extra = sample("Parallel lookup")
+      let _ =
+        Beacon.Store.record(
+          store,
+          {
+            started: {
+              context: { trace_id: root.context.trace_id, span_id: extra.started.context.span_id, sampled: true },
+              parent_id: Some(root.context.span_id),
+              name: extra.started.name,
+              kind: Beacon.Client,
+              wall_ms: root.wall_ms,
+              start_ms: root.start_ms + 60
+            },
+            duration_ms: 20,
+            failed: false,
+            attributes: []
+          }
+        )
+      let _ =
+        Beacon.Store.record(
+          store,
+          {
+            started: root,
+            duration_ms: 100,
+            failed: false,
+            attributes: [
+              Beacon.Text("beacon.component", "Bastion"),
+              Beacon.Integer("http.response.status_code", 200)
+            ]
+          }
+        )
+      let html =
+        Beacon.Dashboard.render(
+          store,
+          "/admin/observability",
+          Some(root.context.trace_id),
+          0
+        )
+      assert String.contains(html, "data-offset-ms=\"0\" data-duration-ms=\"100\" data-self-ms=\"45\"")
+      assert String.contains(html, "data-offset-ms=\"25\" data-duration-ms=\"50\" data-self-ms=\"50\"")
+      assert String.contains(html, "popovertarget=\"beacon-span-" ++ child.context.span_id)
+      assert String.contains(html, "<dt>Self time</dt><dd>45 ms</dd>")
+      assert String.contains(html, "--indent:1")
+      assert String.contains(html, "span-component silo\">Silo")
+      assert String.contains(html, "--start:2500;--length:5000")
+      assert String.contains(html, "<dt>Elapsed</dt><dd>100 ms</dd>")
+    end
+    test "critical path follows sequential spans and the last-finishing parallel branch" do
+      let store = Beacon.Store.open("beacon:test:critical-path")
+      let request = sample("GET /download")
+      let root = request.started
+      let early = timed_child(root, "SELECT release", 0, 15)
+      let parallel = timed_child(root, "Parallel work", 20, 45)
+      let cache = timed_child(root, "Tarball cache", 40, 30)
+      let storage = timed_child(cache.started, "GetObject", 10, 20)
+      let detached = timed_child(root, "Background flush", 70, 35)
+      let _ =
+        List.each(
+          [early, parallel, storage, cache, detached],
+          fn span -> Beacon.Store.record(store, span)
+        )
+      let _ =
+        Beacon.Store.record(
+          store,
+          { started: root, failed: false, duration_ms: 100, attributes: [] }
+        )
+      let html =
+        Beacon.Dashboard.render(
+          store,
+          "/admin/observability",
+          Some(root.context.trace_id),
+          0
+        )
+      let marked = "<tr class=\"critical-span\" data-span-id=\""
+      assert String.contains(html, marked ++ root.context.span_id)
+      assert String.contains(html, marked ++ early.started.context.span_id)
+      assert String.contains(html, marked ++ cache.started.context.span_id)
+      assert String.contains(html, marked ++ storage.started.context.span_id)
+      assert !String.contains(html, marked ++ parallel.started.context.span_id)
+      assert !String.contains(html, marked ++ detached.started.context.span_id)
+    end
+    test "latency buckets show each percentile from matching requests" do
+      let store = Beacon.Store.open("beacon:test:latency-timeline")
+      let seed = sample("GET /packages/example")
+      let _ =
+        List.each(List.range(0, 20), fn index ->
+          let duration = if index < 18 do 10 else if index == 18 do 40 else 200 end end
+          Beacon.Store.record(
+            store,
+            {
+              started: seed.started,
+              duration_ms: duration,
+              failed: false,
+              attributes: [Beacon.Text("http.request.method", "GET")]
+            }
+          )
+        )
+      let unrelated = sample("POST /unmatched")
+      let _ =
+        Beacon.Store.record(
+          store,
+          {
+            started: unrelated.started,
+            duration_ms: 5000,
+            failed: false,
+            attributes: [Beacon.Text("http.request.method", "POST")]
+          }
+        )
+      let at = seed.started.wall_ms
+      let filters =
+        {
+          query: "",
+          errors_only: false,
+          min_duration: 0,
+          time_range: Beacon.Dashboard.parse_time_range("custom", int_to_string(at - 1000), int_to_string(at + 1000)),
+          facets: [("http.request.method", "GET")]
+        }
+      let html =
+        Beacon.Dashboard.render_filtered(
+          store,
+          "/admin/observability",
+          None,
+          0,
+          filters
+        )
+      assert String.contains(html, "data-p50=\"10\" data-p95=\"40\" data-p99=\"200\"")
+      assert String.contains(html, "No request samples")
+      assert !String.contains(html, "data-p99=\"5000\"")
+    end
+  end
+
+end

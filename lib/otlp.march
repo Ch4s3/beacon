@@ -1,0 +1,344 @@
+mod Beacon.Otlp do
+
+  needs IO.Clock
+  needs IO.Mut
+  needs IO.Process
+  needs IO.Spawn
+  needs IO.NetConnect
+  needs IO.NetConnect.TLS
+  needs IO.FileRead
+
+  type Config = {
+    endpoint : String,
+    service_name : String,
+    headers : List((String, String))
+  }
+
+  ptype Delivery = OtlpDelivered(Int) | OtlpRetry | OtlpReject
+
+  pfn env(name) do
+    Authority.must(Env.get(name, ""))
+  end
+
+  pfn parse_headers(value) do
+    List.filter_map(String.split(value, ","), fn item ->
+      match String.split_first(item, "=") do
+      Some((key, value)) -> do
+        let name = String.to_lowercase(Uri.decode(String.trim(key)))
+        if name == "" || List.any(["content-type", "host", "content-length", "connection", "transfer-encoding"], fn reserved -> name == reserved) do
+          None
+        else
+          Some((name, Uri.decode(String.trim(value))))
+        end
+      end
+      None -> None
+      end
+    )
+  end
+
+  doc """Read an explicitly configured HTTP/JSON OTLP traces endpoint and its headers."""
+  fn from_env(default_service) : Option(Config) do
+    let specific = String.trim(env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"))
+    let base = String.trim(env("OTEL_EXPORTER_OTLP_ENDPOINT"))
+    let endpoint =
+      if specific != "" do
+        specific
+      else
+        if base == "" do
+          ""
+        else
+          if String.ends_with(base, "/") do
+            base ++ "v1/traces"
+          else
+            base ++ "/v1/traces"
+          end
+        end
+      end
+    if endpoint == "" do
+      None
+    else
+      do
+        let service = env("OTEL_SERVICE_NAME")
+        let specific_headers = env("OTEL_EXPORTER_OTLP_TRACES_HEADERS")
+        let headers =
+          if specific_headers == "" do
+            env("OTEL_EXPORTER_OTLP_HEADERS")
+          else
+            specific_headers
+          end
+        Some(
+          {
+            endpoint: endpoint,
+            service_name: if service == "" do default_service else service end,
+            headers: parse_headers(headers)
+          }
+        )
+      end
+    end
+  end
+
+  doc """Encode a request envelope containing the same spans retained in the local store."""
+  fn payload(service_name : String, spans : List(Beacon.Finished)) : String do
+    let service =
+      Json.encode_object(
+        [
+          ("key", Json.encode_string("service.name")),
+          ("value", Json.encode_object([("stringValue", Json.encode_string(service_name))]))
+        ]
+      )
+    let metadata = Json.encode_object([("attributes", Json.encode_array([service]))])
+    let scope =
+      Json.encode_object(
+        [
+          ("scope", Json.encode_object([("name", Json.encode_string("beacon"))])),
+          ("spans", Json.encode_array(List.map(spans, Beacon.span_value)))
+        ]
+      )
+    let group =
+      Json.encode_object(
+        [("resource", metadata), ("scopeSpans", Json.encode_array([scope]))]
+      )
+    Json.to_string(
+      Json.encode_object([("resourceSpans", Json.encode_array([group]))])
+    )
+  end
+
+  pfn timeout_ms() do
+    2000
+  end
+
+  pfn receive(read, deadline, remaining, acc) do
+    let wait = deadline - System.monotonic_time()
+    if wait <= 0 || remaining <= 0 do
+      None
+    else
+      match read(Math.min_int(remaining, 4096), wait) do
+      Ok(Some("")) -> Some(acc)
+      Ok(Some(data)) -> receive(read, deadline, remaining - String.byte_size(data), acc ++ data)
+      _ -> None
+      end
+    end
+  end
+
+  pfn collect_reply(read) do
+    receive(read, System.monotonic_time() + timeout_ms(), 65536, "")
+  end
+
+  pfn tls_exchange(socket, host, raw) do
+    match Tls.client_ctx(Tls.default_client_config()) do
+    Ok(Ok(context)) -> do
+      let result =
+        match Tls.connect(socket, context, host) do
+        Ok(tls) -> do
+          let response =
+            match Tls.write(tls, raw) do
+            Ok(_) -> do
+              collect_reply(
+                fn (size, wait) -> Tls.read_timeout(tls, size, wait)
+              )
+            end
+            Err(_) -> None
+            end
+          let _ = Tls.close(tls)
+          response
+        end
+        Err(_) -> None
+        end
+      let _ = Tls.ctx_free(context)
+      result
+    end
+    _ -> None
+    end
+  end
+
+  pfn exchange(req, raw) do
+    let host = Http.host(req)
+    let https =
+      match Http.scheme(req) do
+      Http.SchemeHttps -> true
+      Http.SchemeHttp -> false
+      end
+    let port = Option.unwrap_or(Http.port(req), if https do 443 else 80 end)
+    match Socket.connect_timeout(host, port, timeout_ms()) do
+    Ok(Ok(socket)) -> do
+      let response =
+        match Socket.set_recv_timeout(socket, timeout_ms()) do
+        Err(_) -> None
+        Ok(_) -> do
+          if https do
+            tls_exchange(socket, host, raw)
+          else
+            match Socket.write(socket, raw) do
+            Ok(_) -> do
+              collect_reply(
+                fn (size, wait) -> Socket.recv_deadline(socket, size, wait)
+              )
+            end
+            Err(_) -> None
+            end
+          end
+        end
+        end
+      let _ = Socket.close(socket)
+      response
+    end
+    _ -> None
+    end
+  end
+
+  pfn rejected_count(body) do
+    match Json.parse(body) do
+    Ok(value) -> do
+      match Json.get_in(value, ["partialSuccess", "rejectedSpans"]) do
+      Some(Json.Str(s)) -> Option.unwrap_or(string_to_int(s), 0)
+      Some(Json.Number(n)) -> float_to_int(n)
+      _ -> 0
+      end
+    end
+    Err(_) -> 0
+    end
+  end
+
+  pfn deliver(config : Config, spans) do
+    match Http.post(config.endpoint, payload(config.service_name, spans)) do
+    Err(_) -> OtlpReject
+    Ok(request) -> do
+      let initial =
+        request
+          |> Http.set_header("Content-Type", "application/json")
+          |> Http.set_header("Connection", "close")
+      let req =
+        List.fold_left(config.headers, initial, fn (current, pair) ->
+          let (key, value) = pair
+          Http.set_header(current, key, value)
+        )
+      match http_serialize_request(
+        "POST",
+        Http.host(req),
+        Http.path(req),
+        Http.query(req),
+        Http.headers(req),
+        Http.body(req)
+      ) do
+      Err(_) -> OtlpReject
+      Ok(raw) -> do
+        match exchange(req, raw) do
+        None -> OtlpRetry
+        Some(reply) -> do
+          match http_parse_response(reply) do
+          Err(_) -> OtlpRetry
+          Ok((200, _, body)) -> OtlpDelivered(rejected_count(body))
+          Ok((status, _, _)) -> do
+            if status == 429 || status == 502 || status == 503 || status == 504 do
+              OtlpRetry
+            else
+              OtlpReject
+            end
+          end
+          end
+        end
+        end
+      end
+      end
+    end
+    end
+  end
+
+  pfn stopping(control) do
+    Vault.get_or(control, "stopping", 0) == 1
+  end
+
+  pfn deliver_batch(config, spans, control) do
+    match deliver(config, spans) do
+    OtlpRetry -> do
+      let _ = sleep_ms(1000)
+      if stopping(control) do OtlpReject else deliver(config, spans) end
+    end
+    outcome -> outcome
+    end
+  end
+
+  pfn run_loop(config, store, control, cursor) do
+    let _ = sleep_ms(250)
+    if stopping(control) do
+      ()
+    else
+      do
+        let batch = Beacon.Store.after(store, cursor, 32)
+        let lost =
+          if List.is_empty(batch.spans) do
+            0
+          else
+            match deliver_batch(config, batch.spans, control) do
+            OtlpDelivered(count) -> count
+            _ -> List.length(batch.spans)
+            end
+          end
+        let _ = Vault.incr(control, "dropped", lost + batch.skipped)
+        let _ = Vault.set(control, "cursor", batch.cursor)
+        run_loop(config, store, control, batch.cursor)
+      end
+    end
+  end
+
+  pfn run_exporter(config, store, control) do
+    let _ = run_loop(config, store, control, Vault.get_or(control, "cursor", 0))
+    let _ = Vault.delete(control, "started")
+    ()
+  end
+
+  doc """Start a background exporter once. Returns false if it is already attached or the worker could not start."""
+  fn try_start(config : Config, store : Beacon.Store.Store, control : Vault(Int)) : Bool do
+    if Vault.put_new(control, "started", 1) do
+      do
+        let _ = Vault.set(control, "stopping", 0)
+        match Task.async(fn () -> run_exporter(config, store, control)) do
+        Ok(_) -> true
+        Err(_) -> do
+          let _ = Vault.delete(control, "started")
+          false
+        end
+        end
+      end
+    else
+      false
+    end
+  end
+
+  doc """Start one background exporter. The request path only records to the local ring."""
+  fn start(config : Config, store : Beacon.Store.Store, control : Vault(Int)) do
+    let _ = try_start(config, store, control)
+    ()
+  end
+
+  pfn wait_for_cursor(control, target, deadline) do
+    if Vault.get_or(control, "cursor", 0) >= target do
+      true
+    else
+      do
+        let remaining = deadline - System.monotonic_time()
+        if remaining <= 0 || stopping(control) || Vault.get_or(control, "started", 0) == 0 do
+          false
+        else
+          do
+            let _ = sleep_ms(Math.min_int(remaining, 25))
+            wait_for_cursor(control, target, deadline)
+          end
+        end
+      end
+    end
+  end
+
+  doc """Wait up to timeout_ms (capped at 30 seconds) for the worker to process the spans currently in the store. Processed includes delivery failures accounted for as drops."""
+  fn flush(store : Beacon.Store.Store, control : Vault(Int), timeout_ms : Int) : Bool do
+    let deadline = System.monotonic_time() + Math.max_int(0, Math.min_int(timeout_ms, 30000))
+    wait_for_cursor(control, Beacon.Store.latest(store), deadline)
+  end
+
+  doc """Ask the worker to exit after its current delivery attempt."""
+  fn stop(control : Vault(Int)) do
+    let _ = Vault.set(control, "stopping", 1)
+    ()
+  end
+
+end

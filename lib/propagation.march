@@ -1,0 +1,113 @@
+mod Beacon.Propagation do
+
+  type Remote = { context : Beacon.Context, tracestate : Option(String) }
+
+  pfn lower(byte) do
+    byte >= 97 && byte <= 122
+  end
+
+  pfn digit(byte) do
+    byte >= 48 && byte <= 57
+  end
+
+  pfn key_part(value, maximum, allow_digit) do
+    match Bytes.to_list(Bytes.from_string(value)) do
+    Cons(first, rest) -> do
+      String.byte_size(value) <= maximum && (lower(first) || allow_digit && digit(first)) && List.all(rest, fn byte -> lower(byte) || digit(byte) || byte == 95 || byte == 45 || byte == 42 || byte == 47)
+    end
+    Nil -> false
+    end
+  end
+
+  pfn valid_key(key) do
+    match String.split(key, "@") do
+    Cons(simple, Nil) -> key_part(simple, 256, false)
+    Cons(tenant, Cons(system, Nil)) -> key_part(tenant, 241, true) && key_part(system, 14, false)
+    _ -> false
+    end
+  end
+
+  pfn valid_value(value) do
+    let size = String.byte_size(value)
+    size > 0 && size <= 256 && List.all(Bytes.to_list(Bytes.from_string(value)), fn byte -> byte >= 32 && byte <= 126 && byte != 44 && byte != 61)
+  end
+
+  pfn members(parts, keys, encoded) do
+    match parts do
+    Nil -> do
+      if List.is_empty(encoded) do
+        None
+      else
+        Some(String.join(List.reverse(encoded), ","))
+      end
+    end
+    Cons(part, rest) -> do
+      let member = String.trim(part)
+      if member == "" do
+        members(rest, keys, encoded)
+      else
+        match String.split_first(member, "=") do
+        Some((key, value)) -> do
+          let name = String.trim_end(key)
+          let opaque = String.trim_start(value)
+          if valid_key(name) && valid_value(opaque) && !Set.contains(keys, name, Map.str_cmp) do
+            members(
+              rest,
+              Set.insert(keys, name, Map.str_cmp),
+              Cons(name ++ "=" ++ opaque, encoded)
+            )
+          else
+            None
+          end
+        end
+        None -> None
+        end
+      end
+    end
+    end
+  end
+
+  pfn normalize_tracestate(raw) do
+    if String.byte_size(raw) > 512 || List.any(Bytes.to_list(Bytes.from_string(raw)), fn byte -> byte < 32 && byte != 9) do
+      None
+    else
+      do
+        let parts = String.split(raw, ",")
+        if List.length(parts) > 32 do
+          None
+        else
+          members(parts, Set.empty(), [])
+        end
+      end
+    end
+  end
+
+  doc """Read a W3C version 00 traceparent and optional combined tracestate header. Keep the parent if tracestate is malformed or exceeds this implementation's 512-byte limit."""
+  fn parse(traceparent : String, tracestate : String) : Option(Remote) do
+    Option.map(
+      Beacon.parse_parent(traceparent),
+      fn context -> { context: context, tracestate: normalize_tracestate(tracestate) }
+    )
+  end
+
+  doc """Encode headers for explicit propagation to a destination the application trusts. Supply the local span context and the received vendor state, if present."""
+  fn headers(context : Beacon.Context, tracestate : Option(String)) : List((String, String)) do
+    let parent =
+      "00-" ++
+      context.trace_id ++
+      "-" ++
+      context.span_id ++
+      (if context.sampled do "-01" else "-00" end)
+    match Beacon.parse_parent(parent) do
+    None -> []
+    Some(_) -> do
+      let trace = ("traceparent", parent)
+      match Option.flat_map(tracestate, normalize_tracestate) do
+      Some(state) -> [trace, ("tracestate", state)]
+      None -> [trace]
+      end
+    end
+    end
+  end
+
+end

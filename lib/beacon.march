@@ -1,0 +1,211 @@
+mod Beacon do
+
+  needs IO.Clock
+  needs IO.Random
+
+  type Context = { trace_id : String, span_id : String, sampled : Bool }
+
+  type Kind = Internal | Server | Client
+
+  type Attribute = Text(String, String) | Integer(String, Int)
+
+  type Started = {
+    context : Context,
+    parent_id : Option(String),
+    name : String,
+    kind : Kind,
+    wall_ms : Int,
+    start_ms : Int
+  }
+
+  type Finished = {
+    started : Started,
+    duration_ms : Int,
+    failed : Bool,
+    attributes : List(Attribute)
+  }
+
+  pfn valid_id(value, width, zero) do
+    if String.byte_size(value) != width || value == zero do
+      false
+    else
+      match Bytes.from_hex(value) do
+      Ok(bytes) -> Bytes.to_hex(bytes) == value
+      Err(_) -> false
+      end
+    end
+  end
+
+  doc """Read the version 00 W3C traceparent format. Invalid and unsupported headers are ignored."""
+  fn parse_parent(header : String) : Option(Context) do
+    if String.byte_size(header) != 55 do
+      None
+    else
+      match String.split(header, "-") do
+      Cons("00", Cons(trace_id, Cons(span_id, Cons(flags, Nil)))) -> do
+        let trace_valid = valid_id(trace_id, 32, "00000000000000000000000000000000")
+        let span_valid = valid_id(span_id, 16, "0000000000000000")
+        if trace_valid && span_valid do
+          match Bytes.from_hex(flags) do
+          Ok(bytes) -> do
+            if Bytes.to_hex(bytes) == flags do
+              match Bytes.to_list(bytes) do
+              Cons(flag, Nil) -> do
+                Some(
+                  {
+                    trace_id: trace_id,
+                    span_id: span_id,
+                    sampled: flag % 2 == 1
+                  }
+                )
+              end
+              _ -> None
+              end
+            else
+              None
+            end
+          end
+          Err(_) -> None
+          end
+        else
+          None
+        end
+      end
+      _ -> None
+      end
+    end
+  end
+
+  pfn fresh_id(width, zero) do
+    match Crypto.random_bytes(width) do
+    Ok(bytes) -> do
+      let hex = Bytes.to_hex(bytes)
+      if hex == zero do None else Some(hex) end
+    end
+    Err(_) -> None
+    end
+  end
+
+  doc """Start a span. Roots are sampled by the caller's decision to start recording."""
+  fn start(parent : Option(Context), name : String, kind : Kind) : Option(Started) do
+    let (trace_id, parent_id, sampled) =
+      match parent do
+      Some(c) -> (Some(c.trace_id), Some(c.span_id), c.sampled)
+      None -> (fresh_id(16, "00000000000000000000000000000000"), None, true)
+      end
+    if !sampled do
+      None
+    else
+      match (trace_id, fresh_id(8, "0000000000000000"), System.now_ms()) do
+      (Some(id), Some(span_id), Ok(wall_ms)) -> do
+        let context = { trace_id: id, span_id: span_id, sampled: true }
+        Some(
+          {
+            context: context,
+            parent_id: parent_id,
+            name: name,
+            kind: kind,
+            wall_ms: wall_ms,
+            start_ms: System.monotonic_time()
+          }
+        )
+      end
+      _ -> None
+      end
+    end
+  end
+
+  doc """Return the context to pass to an instrumented child operation."""
+  fn context(started : Started) : Context do
+    started.context
+  end
+
+  doc """Finish a span using monotonic elapsed time."""
+  fn finish(started : Started, failed : Bool, attributes : List(Attribute)) : Finished do
+    let elapsed = System.monotonic_time() - started.start_ms
+    {
+      started: started,
+      duration_ms: if elapsed < 0 do 0 else elapsed end,
+      failed: failed,
+      attributes: attributes
+    }
+  end
+
+  doc """Run an operation once and emit its completed span for either Result variant. Err marks the span as failed. A caught panic marks the span as failed before being raised again. The operation receives the child context, or None when the span is not sampled or cannot start."""
+  fn with_span(parent : Option(Context), name : String, kind : Kind, attributes : List(Attribute), emit : Finished -> () needs sink, run : Option(Context) -> Result(a, e) needs operation) : Result(a, e) needs sink, operation do
+    match start(parent, name, kind) do
+    None -> run(None)
+    Some(span) -> do
+      match __try_call_val(fn _ -> run(Some(context(span)))) do
+      Ok(result) -> do
+        let _ = emit(finish(span, !Result.is_ok(result), attributes))
+        result
+      end
+      Err(message) -> do
+        let _ =
+          emit(
+            finish(span, true, Cons(Text("error.type", "panic"), attributes))
+          )
+        match String.split_first(message, "panic: ") do
+        Some(("", original)) -> panic(original)
+        _ -> panic(message)
+        end
+      end
+      end
+    end
+    end
+  end
+
+  pfn kind_number(kind) do
+    match kind do
+    Internal -> 1
+    Server -> 2
+    Client -> 3
+    end
+  end
+
+  pfn attribute_json(attribute) do
+    let (key, field, value) =
+      match attribute do
+      Text(k, v) -> (k, "stringValue", Json.encode_string(v))
+      Integer(k, v) -> (k, "intValue", Json.encode_string(int_to_string(v)))
+      end
+    Json.encode_object(
+      [
+        ("key", Json.encode_string(key)),
+        ("value", Json.encode_object([(field, value)]))
+      ]
+    )
+  end
+
+  doc """Build one span value in the OTLP JSON schema."""
+  fn span_value(finished : Finished) : JsonValue do
+    let value = finished
+    let span = value.started
+    let ctx = span.context
+    let fields =
+      [
+        ("traceId", Json.encode_string(ctx.trace_id)),
+        ("spanId", Json.encode_string(ctx.span_id)),
+        ("flags", Json.encode_int(1)),
+        ("name", Json.encode_string(span.name)),
+        ("kind", Json.encode_int(kind_number(span.kind))),
+        ("startTimeUnixNano", Json.encode_string(int_to_string(span.wall_ms) ++ "000000")),
+        ("endTimeUnixNano", Json.encode_string(int_to_string(span.wall_ms + value.duration_ms) ++ "000000")),
+        ("attributes", Json.encode_array(List.map(value.attributes, attribute_json))),
+        ("status", Json.encode_object([("code", Json.encode_int(if value.failed do 2 else 0 end))]))
+      ]
+    let full =
+      match span.parent_id do
+      Some(id) -> Cons(("parentSpanId", Json.encode_string(id)), fields)
+      None -> fields
+      end
+    Json.encode_object(full)
+  end
+
+  doc """Encode one span as OTLP JSON without a resource envelope."""
+  fn span_json(finished : Finished) : String do
+    Json.to_string(span_value(finished))
+  end
+
+end

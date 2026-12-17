@@ -1,0 +1,7 @@
+[package]
+name = "beacon"
+version = "0.2.0"
+type = "lib"
+description = "Application tracing and observability for March"
+license = "MIT"
+entrypoint = "lib/beacon.march"

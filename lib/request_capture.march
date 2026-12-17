@@ -1,0 +1,181 @@
+mod Beacon.RequestCapture do
+
+  type Action = Keep | Redact | Drop
+
+  derive Eq for Action
+
+  fn path_prefix() do
+    "http.request.path.param."
+  end
+
+  fn query_prefix() do
+    "http.request.query.param."
+  end
+
+  fn body_prefix() do
+    "http.request.body.field."
+  end
+
+  pfn action_for(rules : List((String, Action)), key) do
+    let actions =
+      List.filter_map(rules, fn pair ->
+        let (name, action) = pair
+        if String.to_lowercase(name) == key do Some(action) else None end
+      )
+    if List.any(actions, fn action -> action == Drop) do
+      Drop
+    else
+      if List.any(actions, fn action -> action == Redact) do
+        Redact
+      else
+        if List.any(actions, fn action -> action == Keep) do Keep else Drop end
+      end
+    end
+  end
+
+  pfn bounded_value(value) do
+    match value do
+    Some(text) -> if String.byte_size(text) <= 160 do Some(text) else None end
+    None -> None
+    end
+  end
+
+  pfn attributes(prefix, rules : List((String, Action)), fields : List((String, Option(String)))) do
+    let keys =
+      List.dedup(List.map(rules, fn pair ->
+        let (name, _) = pair
+        String.to_lowercase(name)
+      ))
+    List.take(List.filter_map(keys, fn key -> do
+      let matching =
+        List.filter_map(fields, fn pair ->
+          let (name, value) = pair
+          if String.to_lowercase(name) == key do Some(value) else None end
+        )
+      if String.byte_size(key) == 0 || String.byte_size(key) > 64 || List.is_empty(matching) do
+        None
+      else
+        match action_for(rules, key) do
+        Drop -> None
+        Redact -> Some(Beacon.Text(prefix ++ key, "[REDACTED]"))
+        Keep -> do
+          match List.take(List.filter_map(matching, bounded_value), 4) do
+          Nil -> None
+          Cons(value, Nil) -> Some(Beacon.Text(prefix ++ key, value))
+          values -> do
+            Some(
+              Beacon.Text(
+                prefix ++ key,
+                Json.to_string(
+                  Json.encode_array(List.map(values, Json.encode_string))
+                )
+              )
+            )
+          end
+          end
+        end
+        end
+      end
+    end), 8)
+  end
+
+  pfn pairs(raw) do
+    List.map(Uri.decode_query(raw), fn pair ->
+      let (key, value) = pair
+      (key, Some(value))
+    )
+  end
+
+  pfn matched_path(template, segments) do
+    match (template, segments) do
+    (Nil, Nil) -> Some([])
+    (Cons("*", Nil), _) -> Some([])
+    (Cons(part, rest), Cons(value, tail)) -> do
+      if String.starts_with(part, ":") do
+        Option.map(
+          matched_path(rest, tail),
+          fn fields -> Cons((String.slice_bytes(part, 1, String.byte_size(part) - 1), Some(Uri.decode(value))), fields)
+        )
+      else
+        if part == value do matched_path(rest, tail) else None end
+      end
+    end
+    _ -> None
+    end
+  end
+
+  doc """Capture selected named route parameters. A trailing wildcard is ignored. Mismatched routes emit no attributes."""
+  fn path_params(rules : List((String, Action)), route_template, path_segments) do
+    if List.is_empty(rules) do
+      []
+    else
+      do
+        let template = List.filter(String.split(route_template, "/"), fn part -> part != "")
+        let segments = List.filter(path_segments, fn part -> part != "")
+        attributes(
+          path_prefix(),
+          rules,
+          Option.unwrap_or(matched_path(template, segments), [])
+        )
+      end
+    end
+  end
+
+  doc """Capture selected decoded query parameters. Unlisted fields are dropped. Drop wins over Redact and Keep, and Redact wins over Keep."""
+  fn query_params(rules : List((String, Action)), raw_query) do
+    if List.is_empty(rules) || String.byte_size(raw_query) > 8192 do
+      []
+    else
+      attributes(query_prefix(), rules, pairs(raw_query))
+    end
+  end
+
+  pfn json_scalar(value) do
+    match value do
+    Json.Str(text) -> Some(text)
+    Json.Number(_) -> Some(Json.to_string(value))
+    Json.Bool(_) -> Some(Json.to_string(value))
+    Json.Null -> Some("null")
+    _ -> None
+    end
+  end
+
+  doc """Capture selected form fields or top-level JSON scalars. Pass no rules to omit the body. Raw bodies and nested JSON values are never emitted."""
+  fn body_fields(rules : List((String, Action)), content_type, raw_body) do
+    if List.is_empty(rules) || String.byte_size(raw_body) > 8192 do
+      []
+    else
+      do
+        let media =
+          String.to_lowercase(
+            String.trim(
+              Option.unwrap_or(
+                List.head_opt(String.split(content_type, ";")),
+                ""
+              )
+            )
+          )
+        let fields =
+          if media == "application/x-www-form-urlencoded" do
+            pairs(raw_body)
+          else
+            if media == "application/json" || String.starts_with(media, "application/") && String.ends_with(media, "+json") do
+              match Json.parse(raw_body) do
+              Ok(Json.Object(entries)) -> do
+                List.map(entries, fn pair ->
+                  let (key, value) = pair
+                  (key, json_scalar(value))
+                )
+              end
+              _ -> []
+              end
+            else
+              []
+            end
+          end
+        attributes(body_prefix(), rules, fields)
+      end
+    end
+  end
+
+end
